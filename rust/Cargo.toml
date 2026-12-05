@@ -20,6 +20,7 @@ panic = "deny"
 [workspace.dependencies]
 neo-base = { path = "crates/base" }
 neo-llm = { path = "crates/llm" }
+neo-providers = { path = "crates/providers" }
 neo-tools = { path = "crates/tools" }
 neo-support = { path = "crates/support" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "signal", "fs"] }

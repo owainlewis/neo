@@ -1,8 +1,8 @@
-//! Provider-neutral LLM types, provider adapters and retry.
+//! Provider-neutral LLM types: requests, responses, messages, content blocks,
+//! usage, the [`Provider`] trait and the provider error type.
 //!
-//! Port of the Go `internal/llm` tree. The root module has no network
-//! transport; each provider lives in its own module and never executes tools
-//! or owns a transcript.
+//! Port of the Go `internal/llm` root package. Like it, this crate has no
+//! network transport: the adapters live in `neo-providers`.
 #![forbid(unsafe_code)]
 
 mod types;

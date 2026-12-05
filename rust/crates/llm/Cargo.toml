@@ -1,6 +1,6 @@
 [package]
 name = "neo-llm"
-description = "Provider-neutral request/response types, provider adapters and retry. Port of internal/llm."
+description = "Provider-neutral request, response, message and usage types. Port of the internal/llm root package (no network transport)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,6 @@ workspace = true
 
 [dependencies]
 neo-base = { workspace = true }
-tokio = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
