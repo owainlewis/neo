@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Run the language-neutral conformance suite against a neo binary.
 #
-#   conformance/run.sh <path-to-neo-binary> [unittest args...]
+#   conformance/run.sh <path-to-neo-binary> [--interactive] [unittest args...]
+#
+# The default run is the headless tier. --interactive adds the tier that drives
+# the terminal UI through a pseudo-terminal (test_interactive.py).
 #
 # Examples:
 #   conformance/run.sh ./neo
@@ -12,12 +15,21 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-  echo "usage: conformance/run.sh <path-to-neo-binary> [unittest args...]" >&2
+  echo "usage: conformance/run.sh <path-to-neo-binary> [--interactive] [unittest args...]" >&2
   exit 2
 fi
 
 bin="$1"
 shift
+args=()
+for arg in "$@"; do
+  if [ "$arg" = "--interactive" ]; then
+    export NEO_CONFORMANCE_INTERACTIVE=1
+  else
+    args+=("$arg")
+  fi
+done
+set -- "${args[@]+"${args[@]}"}"
 if [ ! -x "$bin" ]; then
   echo "conformance: $bin is not an executable file" >&2
   exit 2
