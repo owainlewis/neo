@@ -513,7 +513,8 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.ends_with("No such file or directory (os error 2)"),
+            err.message
+                .ends_with("No such file or directory (os error 2)"),
             "{}",
             err.message
         );
