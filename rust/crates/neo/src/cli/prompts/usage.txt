@@ -1,0 +1,48 @@
+neo — a coding agent
+
+USAGE:
+  neo                Interactive chat mode (default)
+  neo chat           Interactive chat mode (explicit)
+  neo run [options] <prompt>
+                     Run one headless prompt and exit
+  neo agents         List available agent prompts
+  neo sessions       List saved chat sessions
+  neo sessions search <query>
+                     Search saved session transcripts
+  neo doctor         Check local config and environment
+  neo resume <id>    Resume a saved chat session
+  neo login          Log in to an OpenAI ChatGPT/Codex subscription (device code)
+  neo logout         Remove stored subscription credentials
+  neo version        Show the Neo version (also -v, --version)
+  neo help           Show this help
+
+CONFIG:
+  Reads neo.yaml (cwd) → ~/.neo/config.yaml → embedded defaults.
+  Select a backend with the "provider" key: "anthropic" (default), "openai", "openrouter", or "google".
+
+  ANTHROPIC_API_KEY    required when provider is "anthropic"
+  OPENAI_API_KEY       required when provider is "openai" with api_key auth
+  OPENROUTER_API_KEY   required when provider is "openrouter"
+  GOOGLE_API_KEY       required when provider is "google"
+
+  To use a ChatGPT subscription instead of an API key, set in neo.yaml:
+    provider: openai
+    openai_auth: subscription
+  then run "neo login".
+
+AGENT PROMPTS:
+  --agent <name>     Replace the built-in system prompt with a markdown file
+                     from ~/.neo/agents/<name>.md or .neo/agents/<name>.md.
+                     Works with chat, run, and resume. Use "neo agents" to list.
+
+    neo --agent=assistant
+    neo run --agent=reviewer "review the current diff"
+
+HEADLESS RUN:
+  neo run --json --timeout 10m "Review this repo without changing files"
+  cat prompt.md | neo run --json
+  git diff | neo run "Review this diff" -
+
+  Options: --timeout <duration>, --json
+  stdin is the prompt when no prompt argument is given; pass "-" to prepend
+  stdin to a prompt argument.

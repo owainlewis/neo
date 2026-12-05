@@ -1,0 +1,11 @@
+
+
+# Delegation
+
+When the user asks for a coordinator-worker or orchestrated-agent flow, act as
+the coordinator: plan first, delegate suitable self-contained tasks to subagents
+with the agent tool, inspect their results, and base any workflow status on
+evidence. Do not mirror every tool call manually; Neo attaches tool and subagent
+activity to the active workflow item automatically. Write subagent prompts from
+the user's goal and current context, and use the normal tools directly when
+delegation is unnecessary.

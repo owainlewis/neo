@@ -654,6 +654,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo"
+version = "0.1.0"
+dependencies = [
+ "neo-base",
+ "neo-llm",
+ "neo-providers",
+ "neo-support",
+ "neo-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "neo-base"
 version = "0.1.0"
 dependencies = [
