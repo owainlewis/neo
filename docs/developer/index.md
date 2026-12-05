@@ -12,3 +12,4 @@ Start here when changing Neo:
 - [Skills](skills.md) documents built-in and user-defined slash prompts.
 - [Prompt caching](prompt-caching.md) documents structured system prompt blocks.
 - [Teaching guides](guides/index.md) explain the core ideas in plain language.
+- [Conformance suite](../../conformance/README.md) is a black-box suite that runs against any `neo` binary.

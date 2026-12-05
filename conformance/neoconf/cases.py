@@ -131,5 +131,12 @@ def only(*providers):
             return fn(self, *a, **kw)
         wrapper.__name__ = fn.__name__
         wrapper.__doc__ = fn.__doc__
+        wrapper._serial = getattr(fn, "_serial", False)
         return wrapper
     return deco
+
+
+def serial(fn):
+    """Method decorator: the test measures wall-clock time, so run it alone."""
+    fn._serial = True
+    return fn

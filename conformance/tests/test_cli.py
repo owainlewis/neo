@@ -3,7 +3,7 @@
 import json
 import re
 
-from neoconf.cases import Case, reply
+from neoconf.cases import Case, reply, serial
 
 USAGE_RUN = "usage: neo run [--json] [--timeout 10m] <prompt> [-]\n"
 
@@ -241,6 +241,7 @@ class PromptAssembly(Case):
 
 
 class Timeout(Case):
+    @serial
     def test_timeout_flag_bounds_the_run(self):
         from neoconf.cases import Delay
         self.fake.script(Delay(8))

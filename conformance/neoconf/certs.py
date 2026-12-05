@@ -6,9 +6,12 @@ a CA generated here and trusted through SSL_CERT_FILE. That works for any neo
 binary without a base-URL override in the binary itself.
 """
 
+import atexit
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
 
 # Every host a neo binary may contact. The leaf certificate lists them all.
 HOSTS = [
@@ -21,6 +24,7 @@ HOSTS = [
 ]
 
 _cached = None
+_lock = threading.Lock()
 
 
 class Certs:
@@ -40,10 +44,16 @@ def _run(args, cwd):
 
 def get():
     """Generate the CA and leaf once per process."""
+    with _lock:
+        return _get_locked()
+
+
+def _get_locked():
     global _cached
     if _cached is not None:
         return _cached
     directory = tempfile.mkdtemp(prefix="neoconf-certs-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
     c = Certs(directory)
     os.mkdir(c.empty_dir)
     ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]

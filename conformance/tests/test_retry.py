@@ -1,6 +1,6 @@
 """Retry, backoff and HTTP error reporting, per provider."""
 
-from neoconf.cases import Case, Drop, HttpError, Raw, each_provider, only, reply, tool
+from neoconf.cases import Case, Drop, HttpError, Raw, each_provider, reply, serial, tool
 
 NOW = {"Retry-After": "0"}  # an explicit "retry immediately" hint keeps tests fast
 
@@ -85,6 +85,7 @@ class Retry(Case):
         r = self.run_fail()
         self.assertEqual(r.json["error"], "%s 400: %s…" % (self.provider, "é" * 200))
 
+    @serial
     def test_exponential_backoff_without_a_hint(self):
         self.fake.script(HttpError(503, "busy"), HttpError(503, "busy"), reply("recovered"))
         self.run_ok()
@@ -95,6 +96,7 @@ class Retry(Case):
         self.assertGreaterEqual(second, 0.95)
         self.assertLess(second, 1.9)
 
+    @serial
     def test_retry_after_header_is_honoured(self):
         self.fake.script(HttpError(429, "slow down", headers={"Retry-After": "1"}), reply("recovered"))
         self.run_ok()
@@ -102,6 +104,7 @@ class Retry(Case):
         self.assertGreaterEqual(gap, 0.95)
         self.assertLess(gap, 1.6)
 
+    @serial
     def test_invalid_retry_after_falls_back_to_backoff(self):
         self.fake.script(HttpError(429, "slow down", headers={"Retry-After": "soon"}), reply("recovered"))
         self.run_ok()
@@ -133,6 +136,7 @@ class Retry(Case):
 class AnthropicRetry(Case):
     provider = "anthropic"
 
+    @serial
     def test_retry_after_in_the_error_body(self):
         body = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}, "retry_after": 1}
         self.fake.script(HttpError(429, body=body), reply("recovered"))
@@ -141,6 +145,7 @@ class AnthropicRetry(Case):
         self.assertGreaterEqual(gap, 0.95)
         self.assertLess(gap, 1.6)
 
+    @serial
     def test_header_wins_over_body_hint(self):
         body = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}, "retry_after": 5}
         self.fake.script(HttpError(429, body=body, headers=NOW), reply("recovered"))
