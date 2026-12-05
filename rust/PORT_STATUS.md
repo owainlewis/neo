@@ -10,39 +10,49 @@ then start at **Next step**.
 ## Phase checklist
 
 - [x] **Phase 1** — language-neutral conformance suite (`conformance/`)
-- [ ] **Phase 2** — Rust port of everything except the interactive TUI (`rust/`)
+- [x] **Phase 2** — Rust port of everything except the interactive TUI (`rust/`)
 - [ ] **Phase 3** — interactive TUI (ratatui + crossterm)
 - [ ] **Phase 4** — comparison report (`rust/COMPARISON.md`) and non-blocking CI job
 
 ## Next step
 
-Start Phase 2. Nothing exists in `rust/` yet except this file.
+Start Phase 3: the interactive TUI in ratatui + crossterm.
 
-1. `cargo init --name neo rust` (binary crate named `neo`; add `#![forbid(unsafe_code)]`).
-2. Port in the order below, running `conformance/run.sh rust/target/debug/neo <module>`
-   after each step. Each row names the conformance module that judges it.
-3. Phase 2 is done when `conformance/run.sh rust/target/release/neo` (headless
-   tier, no `--interactive`) passes 3 times in a row and `cargo fmt --check`,
-   `cargo clippy --all-targets -- -D warnings` and `cargo test` are clean.
+1. Read `rust/crates/neo/PORT_NOTES.md` ("Phase 3 hooks") and `internal/tui/*.go` with its tests.
+2. Replace the stub `tui::run(ctx, options)` in `rust/crates/neo/src/tui.rs` and set
+   `tui::AVAILABLE = true`. `cli::chat::run_chat_session` already builds `tui::Options`
+   (shared `Arc<Agent>`, skills, session-save closure, model switcher, workflow and
+   subagent event receivers). Session creation must happen before the UI starts, as in Go
+   (it is currently skipped while the UI is a stub; see judgement call 10).
+3. Oracle: `conformance/run.sh rust/target/release/neo --interactive` (15 pty tests: session
+   save/resume, skills, subagents, workflow tool, approvals: y/n + enter, esc denies). The
+   UI must answer nothing special, but must accept typed text + Enter as a prompt and print
+   the literal text `approve?` while an approval is pending.
+4. Port the TUI unit tests that translate; add state-machine tests for the update logic.
+5. Then Phase 4: `rust/COMPARISON.md` (numbers listed in the brief; reuse
+   `scripts/performance.sh` where it applies). The Go binary cannot be built in the cloud
+   sandbox (judgement call 2); use the nightly at the branch base commit or CI artefacts.
+   The CI jobs for both binaries already exist in `.github/workflows/ci.yml`; add
+   `--interactive` to the Rust job once Phase 3 is green.
 
-Suggested order (Go package → conformance module that covers it):
+## Phase 2: what exists
 
-| # | Port | Go source | Judged by |
-| --- | --- | --- | --- |
-| 1 | CLI dispatch, usage/version text, `--agent` extraction, Go-`flag`-style `run` parsing, JSON result encoder | `cmd/neo/main.go` | `test_cli` |
-| 2 | config (embedded defaults via `include_str!`, first-file-wins, validation messages) | `internal/config` | `test_config` |
-| 3 | llm types, `HTTPError`, API-key lookup, retry/backoff | `internal/llm`, `internal/llm/retry` | `test_retry` |
-| 4 | Anthropic adapter (SSE reassembly, cache breakpoints) | `internal/llm/anthropic` | `test_providers.Anthropic`, `EveryProvider.*__anthropic` |
-| 5 | OpenAI Responses, Codex subscription stream, chat completions/OpenRouter, Google | `internal/llm/{openai,chatcompletions,openrouter,google}` | `test_providers` |
-| 6 | agent loop (policy-free), tool registry, parallel scheduling | `internal/agent`, `internal/tools/tool.go` | `test_providers`, `test_tools` |
-| 7 | tools: bash, read/write/edit, grep/glob (shell out to `rg`), atomicfile | `internal/tools`, `internal/atomicfile` | `test_tools` |
-| 8 | workspace, projectctx, profile, system prompt assembly | `internal/{workspace,projectctx,profile}` | `test_context` |
-| 9 | compaction | `internal/compact` | `test_compaction` |
-| 10 | session store, `sessions`/`sessions search`, tabwriter-equivalent output | `internal/session`, `cmd/neo/sessions.go` | `test_sessions` |
-| 11 | doctor, logout, auth store/token source, logging | `cmd/neo/doctor.go`, `internal/auth`, `internal/logx` | `test_doctor` |
-| 12 | not reachable headless, port with unit tests only: skills, subagent, workflow, approval, `neo login` device flow | `internal/{skills,subagent,workflow,approval,auth}` | Go unit tests ported; interactive tier in Phase 3 |
+Cargo workspace in `rust/` (stable toolchain, `unsafe_code = forbid`, clippy denies
+`unwrap`/`expect`/`panic` outside tests). 31k lines including tests. Each crate has a
+`PORT_NOTES.md` with its public API, ported-test table, differences and suspected Go bugs.
 
-Port the Go unit tests next to each module as you go.
+| Crate | Go packages | Unit tests |
+| --- | --- | --- |
+| `neo-base` | atomicfile, logx, plus `Ctx` (Go `context` equivalent) | 16 |
+| `neo-llm` | llm root types, `Provider` trait, `HttpError` | 7 |
+| `neo-providers` | llm/retry, anthropic, openai (+codex), chatcompletions, openrouter, google | 159 (92 Go tests ported) |
+| `neo-tools` | tools | 92 (56 Go tests ported) |
+| `neo-support` | workspace, config, session, profile, projectctx, skills, approval, auth | 145 (92 Go tests ported) |
+| `neo` (bin) | agent, compact, subagent, workflow, cmd/neo | 179 (149 Go tests ported) |
+
+Verified on the final commit: `cargo fmt --all --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace` (598 tests) all clean;
+`conformance/run.sh rust/target/release/neo` 282/282, three consecutive runs.
 
 ## Phase 1: what exists
 
@@ -62,7 +72,11 @@ Results against the Go binary (`nightly-20261007-f2bc8d1`, identical commit to
 | headless | 282 | 282 pass | 4 consecutive runs, ~55 s each |
 | interactive | 15 | 15 pass | 3 consecutive runs, ~24 s each |
 
-Rust binary: not built yet (0/297).
+Rust binary (release build): headless 282/282, 3 consecutive runs (~45 s each). Interactive
+tier: not applicable until Phase 3 (the UI is a stub that exits 1).
+
+CI on the PR (GitHub Actions, built from source): `Go checks` (`go test -race ./...`),
+`golangci-lint` and `Conformance (Go binary)` (both tiers) all pass.
 
 ### Coverage map
 
@@ -97,9 +111,8 @@ Rust binary: not built yet (0/297).
    `proxy.golang.org` (toolchain and module downloads). The Go binary under
    test is the published nightly `nightly-20261007-f2bc8d1` (checksum verified
    against the release's `checksums.txt`), which is exactly `main`'s HEAD
-   commit `f2bc8d1`. **`go test ./...` was not run**; since no Go file changed
-   on this branch, the Go tests are unaffected, but this was not re-verified
-   here. `just conformance` with no argument (which runs `go build`) is
+   commit `f2bc8d1`. `go test ./...` could not be run locally; it runs and passes in the PR's CI
+   (`Go checks`), as does the suite against a from-source Go build. `just conformance` with no argument (which runs `go build`) is
    likewise untested here; `just conformance <binary>` was run.
 3. **Two tiers.** The brief asked for the suite to drive `neo run --json`, and
    also listed scenarios (subagents, skills, session persistence/resume,
@@ -122,6 +135,11 @@ Rust binary: not built yet (0/297).
 7. **Timing bounds.** Backoff tests use the documented 500 ms base with a
    lower bound (0.45 s) and a loose upper bound; the suite runs serially so
    they hold under load. Most retry tests use `Retry-After: 0` to stay fast.
+9. **Parallel port.** Phase 2 was written as a workspace so independent crates could be
+   ported and tested separately; `ContentBlock` is a flat struct mirroring Go (with a
+   `kind()` enum for exhaustive matches) because it is the on-disk session format.
+10. **Stubbed UI does not create sessions.** Go creates the session before the UI starts;
+   the stub would leave an empty row per invocation, so creation waits for Phase 3.
 8. **Suite language.** Python 3 standard library plus the `openssl` CLI, so it
    belongs to neither implementation.
 
@@ -168,28 +186,52 @@ Found while writing the suite; each is pinned by a test.
 
 ## Go bugs found
 
-None confirmed. Observations that are not clearly bugs and were kept as-is:
+None that the conformance suite pins as wrong. Suspected oddities, Go-compatible behaviour
+kept unless stated (details in each crate's `PORT_NOTES.md`):
 
 - A command killed by a signal is reported to the model as `exit -1`.
-- `write_file` to a path whose parent is a regular file reports
-  `stat <path>: not a directory` rather than a create-directory error.
-- A mid-stream Anthropic `error` event is retried like a transport error, with
-  backoff but without honouring any retry hint.
+- An Anthropic stream cut mid-line is a permanent decode error (not retried); cut between
+  events it is retried.
+- `grep`/`glob` hang until the run deadline when `rg` emits a line of 64 KiB or more.
+  **Rust deviates**: it stops `rg` and returns `rg: an output line exceeds 65536 bytes;
+  narrow the pattern or path`. Not covered by the suite; revert in `neo-tools/src/search.rs`
+  (`line_too_long`) for strict parity.
+- `session.matchingExcerpt` indexes the original text with an offset from the lower-cased
+  text and can panic; Rust clamps.
+- `skills.DisplayName` upper-cases the first byte (corrupts non-ASCII names); Rust leaves
+  such a character alone.
+- bash waits unboundedly for pipe EOF after killing the process group.
+- The subagent supervisor's event channel is never drained in chat mode.
 
 ## Rust dependencies
 
-None yet. Planned, to be justified here as each is added: `tokio`, `reqwest`
-(rustls, native roots), `serde`, `serde_json`, `serde_yaml` (or maintained
-fork), `clap` (or a hand-rolled parser if Go-`flag` parity is simpler without
-it), `thiserror`; Phase 3: `ratatui`, `crossterm`.
+| Crate | Why |
+| --- | --- |
+| tokio | async runtime, process, signals, timers |
+| reqwest (rustls, native roots) | HTTPS with streaming; honours `HTTPS_PROXY` and `SSL_CERT_FILE` |
+| serde, serde_json (`raw_value`) | JSON; raw values replay provider data verbatim |
+| serde_yaml_ng | config YAML (maintained fork of the archived serde_yaml) |
+| thiserror | typed errors |
+| chrono (`std`, `clock`) | RFC 3339 with offsets and local-zone display for `neo sessions` |
+| nix (`signal`, `fs`) | `killpg` and `pipe2` without `unsafe` |
+| regex, sha2 | log redaction and payload digests |
+| libc | one constant (`O_NOFOLLOW`) |
+| tempfile (dev) | tests |
+
+`clap` was not used: `neo run` follows Go `flag` semantics and error texts, which is less
+code hand-rolled than configured. 166 crates in the resolved tree for the binary.
 
 ## Known gaps
 
-- Rust port not started.
-- `go test ./...` not run in this environment (see judgement call 2).
-- `neo login` (device-code flow) has no conformance coverage: it needs a
-  scripted `auth.openai.com`; the fake already terminates that host but no
-  scenario exists. Token refresh on expiry is likewise untested.
-- Images, steering, `/model` switching and queueing are TUI features with no
-  interactive-tier scenario yet.
+- No Rust TUI yet: `neo`, `neo chat` and `neo resume <id>` do all pre-UI work, then print
+  `the interactive UI is not available in this build yet; use \`neo run\` for a headless prompt`
+  and exit 1. Subagents, workflow tool, skills expansion and approvals are ported and
+  unit-tested but only reachable from the UI.
+- Request bodies are semantically equal to Go's, not byte-equal (Go escapes `<>&`);
+  `User-Agent` is `neo/<version>`; decoder messages after neo's own prefixes are serde's.
+- A session file with a role other than user/assistant/tool, or JSON `null` in a string
+  field of a content block, loads in Go but not in Rust.
+- `neo login` (device-code flow) and token refresh have unit tests against a local server
+  but no conformance scenario.
+- Images, steering, `/model` switching and queueing have no interactive-tier scenario.
 - macOS: the suite relies on `SSL_CERT_FILE`, which Go ignores on macOS.
