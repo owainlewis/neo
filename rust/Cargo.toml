@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Every dependency is justified in PORT_STATUS.md ("Rust dependencies").
+[workspace.dependencies]
+neo-base = { path = "crates/base" }
+neo-llm = { path = "crates/llm" }
+neo-providers = { path = "crates/providers" }
+neo-tools = { path = "crates/tools" }
+neo-support = { path = "crates/support" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "signal", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,31 @@
+[package]
+name = "neo"
+description = "The neo binary: policy-free agent loop, compaction, subagents, workflow tool and the command line."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "neo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neo"
+path = "src/main.rs"
+
+[dependencies]
+neo-base = { workspace = true }
+neo-llm = { workspace = true }
+neo-providers = { workspace = true }
+neo-tools = { workspace = true }
+neo-support = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

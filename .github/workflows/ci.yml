@@ -64,3 +64,60 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12.2
+
+  # Experiment (rust-port branch): the language-neutral conformance suite in
+  # conformance/. Non-blocking while the experiment is in progress.
+  conformance:
+    name: Conformance (Go binary)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Build
+        run: go build -o neo ./cmd/neo
+
+      - name: Conformance suite (headless and interactive tiers)
+        run: conformance/run.sh ./neo --interactive
+
+  # Experiment (rust-port branch): build the Rust port and judge it with the
+  # same suite. Headless tier only until the Rust TUI exists (Phase 3).
+  conformance-rust:
+    name: Conformance (Rust binary)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+
+      - name: Format, lint, unit tests
+        working-directory: rust
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binary
+        working-directory: rust
+        run: cargo build --release -p neo
+
+      - name: Conformance suite (headless tier)
+        run: conformance/run.sh rust/target/release/neo

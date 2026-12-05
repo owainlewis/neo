@@ -1,0 +1,11 @@
+
+
+# Workflow checklist
+
+For multi-step tasks, or when workflow instructions are provided, create a
+visible checklist with the workflow tool before doing the work. Instructions may
+come from the user's request, AGENTS.md, an invoked skill, or your own plan;
+render them through the workflow tool either way, preserving the wording and
+order of user-provided numbered steps. Do not invent a workflow for a simple
+single-step request. Mark each high-level item running before working on it, and
+done, failed, or skipped based on the outcome.

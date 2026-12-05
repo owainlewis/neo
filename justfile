@@ -25,6 +25,19 @@ test:
 test-verbose:
     go test -v ./...
 
+# Run the language-neutral conformance suite (conformance/README.md) against a
+# neo binary. With no argument it builds and tests the Go binary; pass a path to
+# test any other build, e.g. `just conformance rust/target/release/neo`.
+conformance bin="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="{{bin}}"
+    if [ -z "$bin" ]; then
+      just build
+      bin=./neo
+    fi
+    ./conformance/run.sh "$bin"
+
 # Build the release-shaped binary and run stable local microbenchmarks
 performance:
     ./scripts/performance.sh

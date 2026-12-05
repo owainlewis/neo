@@ -1,0 +1,5 @@
+Spawn a fresh subagent with a self-contained prompt; returns {"ok","output","kind","took","code"}.
+The subagent has NO memory of this conversation — include everything it needs in the prompt.
+ok=false: the subagent failed, timed out, or was denied (output says why; re-plan).
+ok=true: it completed — judge the output's content yourself.
+For independent investigations, issue several mode=inspect calls together. Use mode=work for one delegated change at a time.
