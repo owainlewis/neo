@@ -1,4 +1,31 @@
-# Rust port status
+# Rust port status (ALTERNATE branch: read this first)
+
+> **This is not the canonical branch.** Two runs of the scheduled Rust-port task
+> started at the same time on 2026-12-05. The other run pushed to `rust-port`
+> first, opened draft PR #381 and went on to Phase 2. This run found the branch
+> taken when it tried to push its own Phase 1, did not force-push or merge, and
+> parked its work here as `rust-port-alt-conformance` so nothing was lost.
+>
+> **Resume from `rust-port` and its `rust/PORT_STATUS.md`, not from this file.**
+> Nothing on this branch needs to be continued. It is safe to delete.
+>
+> What is here that `rust-port` did not have when this was written (13:30 UTC):
+> a second, independently written conformance suite, 436 tests against 297
+> (413 headless + 23 interactive, all passing against the Go nightly built from
+> `f2bc8d1`, three runs in a row, about 42s). Both suites use the same
+> technique (an HTTPS-intercepting fake provider), so tests can be carried
+> across. Coverage worth folding into the canonical suite if it is missing
+> there:
+>
+> - `conformance/golden/`: exact tool specs and one full request body per provider
+> - `tests/test_subscription.py`: token refresh against a fake `auth.openai.com`, account id taken from the JWT, credentials rewritten at 0600, `neo logout` keeping other entries
+> - `tests/test_logging.py`: `NEO_LOG` JSON lines, redaction, hashed versus verbose payloads
+> - `tests/test_providers.py`: replay of OpenAI reasoning items and Gemini thought-signature parts, Gemini calls without ids, zero-argument tool calls replayed as `{}`
+> - `tests/test_retry.py`: backoff lower and upper bounds, Retry-After versus Anthropic body hint precedence, excerpting of non-JSON error bodies
+> - `neoconf/runner.py`: four tests at a time with timing tests run alone
+>
+> The rest of this file is this run's own status as it stood, kept for the
+> judgement calls and the "Go bugs found" list.
 
 An owner-approved experiment on the `rust-port` branch: port Neo to Rust and
 judge both implementations with one language-neutral conformance suite.
