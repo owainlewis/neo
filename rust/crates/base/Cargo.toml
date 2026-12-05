@@ -1,0 +1,19 @@
+[package]
+name = "neo-base"
+description = "Foundations shared by every neo crate: cancellation context, atomic file writes, debug logging."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = "0.10"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+
+[dev-dependencies]
+tempfile = "3"
