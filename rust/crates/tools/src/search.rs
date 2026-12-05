@@ -506,9 +506,16 @@ mod tests {
         let err = grep(&root, json!({"pattern": "x", "path": "no-such-dir"}))
             .await
             .unwrap_err();
-        assert_eq!(
-            err.message,
-            "rg: rg: no-such-dir: No such file or directory (os error 2)"
+        // ripgrep's wording between the path and the OS error varies by version.
+        assert!(
+            err.message.starts_with("rg: rg: no-such-dir: "),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.ends_with("No such file or directory (os error 2)"),
+            "{}",
+            err.message
         );
     }
 
