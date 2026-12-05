@@ -152,7 +152,7 @@ def system_text(req: dict) -> str:
         if isinstance(system, list):
             return "".join(b["text"] for b in system)
         return system or ""
-    if provider == "openai":
+    if provider in ("openai", "openai-codex"):
         return body.get("instructions", "")
     if provider == "openrouter":
         return "".join(m["content"] for m in body["messages"] if m["role"] == "system")
@@ -166,7 +166,7 @@ def tool_names(req: dict) -> list:
     body, provider = req["body"], req["provider"]
     if provider == "anthropic":
         return [t["name"] for t in body.get("tools", [])]
-    if provider == "openai":
+    if provider in ("openai", "openai-codex"):
         return [t["name"] for t in body.get("tools", [])]
     if provider == "openrouter":
         return [t["function"]["name"] for t in body.get("tools", [])]
@@ -182,7 +182,7 @@ def tool_schemas(req: dict) -> dict:
     if provider == "anthropic":
         for t in body.get("tools", []):
             out[t["name"]] = (t["description"], t["input_schema"])
-    elif provider == "openai":
+    elif provider in ("openai", "openai-codex"):
         for t in body.get("tools", []):
             out[t["name"]] = (t["description"], t["parameters"])
     elif provider == "openrouter":
@@ -207,7 +207,7 @@ def tool_results(req: dict) -> list:
             for b in m["content"]:
                 if b["type"] == "tool_result":
                     out.append((b["tool_use_id"], b.get("content", ""), bool(b.get("is_error", False))))
-    elif provider == "openai":
+    elif provider in ("openai", "openai-codex"):
         for item in body["input"]:
             if item["type"] == "function_call_output":
                 out.append((item["call_id"], item["output"], None))
@@ -241,7 +241,7 @@ def user_texts(req: dict) -> list:
         for m in body["messages"]:
             if m["role"] == "user":
                 out += [b["text"] for b in m["content"] if b["type"] == "text"]
-    elif provider == "openai":
+    elif provider in ("openai", "openai-codex"):
         for item in body["input"]:
             if item["type"] == "message" and item["role"] == "user":
                 out += [p["text"] for p in item["content"] if p["type"] == "input_text"]
@@ -278,3 +278,24 @@ class NeoTest(unittest.TestCase):
     def assertScriptConsumed(self, sb: Sandbox):
         self.assertEqual(sb.fake.script, [], "scripted responses were not all requested")
         self.assertEqual(sb.fake.unexpected, [], "binary made more requests than scripted")
+
+
+def per_provider(fn):
+    """Mark a test method taking (self, provider); see expand_providers."""
+    fn._per_provider = True
+    return fn
+
+
+def expand_providers(cls):
+    """Turn each @per_provider method into one test method per provider."""
+    for name, fn in list(vars(cls).items()):
+        if not getattr(fn, "_per_provider", False):
+            continue
+        delattr(cls, name)
+        for provider in PROVIDERS:
+            def test(self, _fn=fn, _provider=provider):
+                return _fn(self, _provider)
+            test.__name__ = "%s__%s" % (name, provider)
+            test.__doc__ = fn.__doc__
+            setattr(cls, test.__name__, test)
+    return cls

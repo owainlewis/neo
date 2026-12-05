@@ -45,10 +45,11 @@ PROVIDER_HOSTS = {
     "api.openai.com": "openai",
     "openrouter.ai": "openrouter",
     "generativelanguage.googleapis.com": "google",
+    "chatgpt.com": "openai-codex",
 }
 # Hosts the binary may contact for subscription auth. They are terminated
 # locally too so nothing leaves the machine; requests to them are recorded.
-EXTRA_HOSTS = ["chatgpt.com", "auth.openai.com"]
+EXTRA_HOSTS = ["auth.openai.com"]
 
 
 def make_certs(directory: str) -> dict:
@@ -156,6 +157,19 @@ def openai_body(step: dict) -> dict:
         body["status"] = "incomplete"
         body["incomplete_details"] = {"reason": "max_output_tokens"}
     return body
+
+
+def codex_stream(step: dict) -> str:
+    """The ChatGPT/Codex backend streams Responses API events over SSE."""
+    body = openai_body(step)
+    items, body["output"] = body["output"], []
+    out = ""
+    for item in items:
+        out += "event: response.output_item.done\ndata: %s\n\n" % json.dumps(
+            {"type": "response.output_item.done", "item": item})
+    kind = "response.incomplete" if body["status"] == "incomplete" else "response.completed"
+    out += "event: %s\ndata: %s\n\n" % (kind, json.dumps({"type": kind, "response": body}))
+    return out
 
 
 def chat_body(step: dict) -> dict:
@@ -353,6 +367,9 @@ class FakeProvider:
             return self._send_sse(tls, frames[: max(1, len(frames) // 2)], False)
         if provider == "anthropic":
             return self._send_sse(tls, anthropic_frames(step), True)
+        if provider == "openai-codex":
+            self._send(tls, 200, {"content-type": "text/event-stream"}, codex_stream(step).encode())
+            return True
         if provider == "openai":
             payload = openai_body(step)
         elif provider == "openrouter":
