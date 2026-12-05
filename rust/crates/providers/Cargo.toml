@@ -1,0 +1,22 @@
+[package]
+name = "neo-providers"
+description = "LLM provider adapters (Anthropic, OpenAI Responses, ChatGPT/Codex subscription, OpenRouter, Google Gemini) and the shared retry/backoff transport. Port of internal/llm/{retry,anthropic,openai,chatcompletions,openrouter,google}."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neo-base = { workspace = true }
+neo-llm = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The unit tests run a plain-HTTP server on 127.0.0.1 (the httptest equivalent).
+tokio = { workspace = true, features = ["net"] }

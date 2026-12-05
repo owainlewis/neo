@@ -1,0 +1,22 @@
+[package]
+name = "neo-tools"
+description = "Tool interface, registry and the built-in tools (bash, read_file, write_file, edit_file, grep, glob). Port of internal/tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neo-base = { workspace = true }
+neo-llm = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Safe wrappers for the two syscalls bash needs and std does not expose:
+# kill(-pgid, SIGKILL) and pipe2(O_CLOEXEC). See PORT_NOTES.md.
+nix = { version = "0.31", default-features = false, features = ["signal", "fs"] }
+
+[dev-dependencies]
+tempfile = "3"

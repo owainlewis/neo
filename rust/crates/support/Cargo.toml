@@ -1,0 +1,27 @@
+[package]
+name = "neo-support"
+description = "Local state and project context: workspace, config, sessions, agent profiles, AGENTS.md, skills, tool approvals, subscription auth."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neo-base = { workspace = true }
+neo-llm = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# YAML for neo.yaml and SKILL.md frontmatter (maintained fork of serde_yaml 0.9).
+serde_yaml_ng = "0.10"
+# RFC 3339 timestamps in session/auth files and local-zone display in the CLI.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# O_NOFOLLOW for the AGENTS.md read (constant only; no unsafe).
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
