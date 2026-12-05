@@ -88,9 +88,13 @@ pub(crate) fn parse_headless_args(
     if want_stdin || parts.is_empty() {
         if let Stdin::Piped(mut reader) = stdin {
             let mut bytes = Vec::new();
-            reader
-                .read_to_end(&mut bytes)
-                .map_err(|err| format!("read stdin: {err}"))?;
+            // Go names the file it was reading: `read /dev/stdin: <strerror>`.
+            reader.read_to_end(&mut bytes).map_err(|err| {
+                format!(
+                    "read stdin: read /dev/stdin: {}",
+                    neo_base::atomicfile::strerror(&err)
+                )
+            })?;
             let text = String::from_utf8_lossy(&bytes);
             let text = text.trim();
             if !text.is_empty() {
@@ -383,7 +387,7 @@ mod tests {
         let (_, prompt) = parse_headless_args(&strings(&["from", "args"]), stdin).unwrap();
         assert_eq!(prompt, "from args");
         let err = parse_headless_args(&[], Stdin::Piped(Box::new(Untouchable))).unwrap_err();
-        assert_eq!(err, "read stdin: stdin must not be read");
+        assert_eq!(err, "read stdin: read /dev/stdin: stdin must not be read");
     }
 
     #[test]
