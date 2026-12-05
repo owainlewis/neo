@@ -22,7 +22,10 @@ pub enum Compaction {
     /// The transcript still fits (or has no safe place to cut); keep it as is.
     Unchanged,
     /// The transcript was rewritten. `usage` is what the summary request cost.
-    Replaced { messages: Vec<Message>, usage: Usage },
+    Replaced {
+        messages: Vec<Message>,
+        usage: Usage,
+    },
 }
 
 impl Compaction {

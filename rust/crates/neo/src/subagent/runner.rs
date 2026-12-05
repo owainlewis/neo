@@ -56,7 +56,11 @@ impl AgentRunner {
 
     /// Change the provider and model used by future workers. Running workers
     /// keep the backend they started with.
-    pub fn set_backend(&self, provider: Arc<dyn Provider>, model: &str) -> Result<(), ModelRequired> {
+    pub fn set_backend(
+        &self,
+        provider: Arc<dyn Provider>,
+        model: &str,
+    ) -> Result<(), ModelRequired> {
         let model = model.trim();
         if model.is_empty() {
             return Err(ModelRequired);
@@ -165,17 +169,16 @@ pub(crate) fn translate(event: &agent::Event) -> Option<AgentEvent> {
             call,
             text,
             is_error,
-        } => is_error.then(|| {
-            AgentEvent::new(AgentEventKind::Tool, format!("{} error: {text}", call.name))
-        }),
+        } => is_error
+            .then(|| AgentEvent::new(AgentEventKind::Tool, format!("{} error: {text}", call.name))),
         agent::Event::Error(err) => Some(AgentEvent::new(AgentEventKind::Error, err.to_string())),
         agent::Event::MaxTurnsReached { .. } => Some(AgentEvent::new(
             AgentEventKind::Error,
             agent::Error::MaxTurns.to_string(),
         )),
-        agent::Event::ParallelStart { .. } | agent::Event::SteeringApplied(_) | agent::Event::Done => {
-            None
-        }
+        agent::Event::ParallelStart { .. }
+        | agent::Event::SteeringApplied(_)
+        | agent::Event::Done => None,
     }
 }
 
@@ -421,7 +424,10 @@ mod tests {
             None
         );
         assert_eq!(
-            translate(&agent::Event::ToolCall(call("read_file", json!({"path": "a.go"})))),
+            translate(&agent::Event::ToolCall(call(
+                "read_file",
+                json!({"path": "a.go"})
+            ))),
             Some(AgentEvent::new(AgentEventKind::Tool, "read a.go"))
         );
         assert_eq!(

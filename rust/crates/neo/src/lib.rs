@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod cli;
 pub mod compact;
 pub mod subagent;
+pub mod tui;
 pub mod workflow;
 
 #[cfg(test)]

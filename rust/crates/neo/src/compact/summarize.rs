@@ -170,11 +170,6 @@ pub fn trigger_tokens_for_context_window(context_window_tokens: u64) -> u64 {
     go_trigger(window)
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 fn go_trigger(window: u64) -> u64 {
     (window as f64 * (TRIGGER_PERCENT as f64 / 100.0)) as u64
 }
@@ -250,10 +245,7 @@ mod tests {
     async fn below_trigger_is_no_op() {
         let prov = FakeProvider::new(vec![]);
         let s = summarizer(&prov, 1_000_000, 2);
-        let result = s
-            .compact(&Ctx::background(), &turns(10), 0)
-            .await
-            .unwrap();
+        let result = s.compact(&Ctx::background(), &turns(10), 0).await.unwrap();
         assert_eq!(result, Compaction::Unchanged);
         assert_eq!(result.usage(), Usage::default());
         assert_eq!(prov.calls().len(), 0);
@@ -455,6 +447,7 @@ mod tests {
             ..Default::default()
         };
         let msgs = vec![Message::new(Role::User, vec![block])];
-        assert_eq!(estimate_tokens(&msgs), (4 + 4 + 9 + 3) / 4);
+        // 4 + 4 + 9 + 3 = 20 bytes, four per token.
+        assert_eq!(estimate_tokens(&msgs), 5);
     }
 }

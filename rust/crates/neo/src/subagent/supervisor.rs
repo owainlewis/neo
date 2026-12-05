@@ -203,10 +203,7 @@ impl Supervisor {
     }
 
     fn admit_and_register(&self, input: &str, call: &CallMetadata, generation: u64) -> Option<u64> {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         if registry.agents >= self.budget.max_agents {
             return None;
         }
@@ -333,7 +330,8 @@ impl Tool for AgentTool {
     }
 
     fn parallel_safe(&self, input: &Input) -> bool {
-        parse_agent_mode(input) == Ok(AgentMode::Inspect) && !string_input(input, "prompt").trim().is_empty()
+        parse_agent_mode(input) == Ok(AgentMode::Inspect)
+            && !string_input(input, "prompt").trim().is_empty()
     }
 
     fn run<'a>(
@@ -347,7 +345,10 @@ impl Tool for AgentTool {
                 return Err(ToolError::new("agent: missing required input: prompt"));
             }
             let mode = parse_agent_mode(&input).map_err(ToolError::new)?;
-            let result = self.sup.run_agent_prompt(tcx, &self.dir, prompt, mode).await;
+            let result = self
+                .sup
+                .run_agent_prompt(tcx, &self.dir, prompt, mode)
+                .await;
             Ok(format!(
                 "{{\"ok\":{},\"kind\":{},\"took\":{},\"code\":{}}}\n{}",
                 result.ok,
@@ -414,7 +415,9 @@ pub(crate) mod tests {
         }
 
         /// A runner that returns the same result every time.
-        pub(crate) fn fixed(result: Result<&'static str, (&'static str, &'static str)>) -> Arc<Self> {
+        pub(crate) fn fixed(
+            result: Result<&'static str, (&'static str, &'static str)>,
+        ) -> Arc<Self> {
             Self::new(move |_, _, _, _| {
                 Box::pin(async move {
                     result
@@ -641,7 +644,10 @@ pub(crate) mod tests {
             "{\"ok\":true,\"kind\":\"agent\",\"took\":\"0s\",\"code\":\"\"}\nreport: check this"
         );
         assert_eq!(
-            tool.run(&tcx(), input(json!({}))).await.unwrap_err().message,
+            tool.run(&tcx(), input(json!({})))
+                .await
+                .unwrap_err()
+                .message,
             "agent: missing required input: prompt"
         );
         assert_eq!(
@@ -728,13 +734,19 @@ pub(crate) mod tests {
     // Go: TestRunAgentPromptCancellation
     #[tokio::test]
     async fn cancellation() {
-        let runner =
-            ScriptedRunner::new(|ctx, _, _, _| Box::pin(async move { Err(ctx_error(ctx, "partial")) }));
+        let runner = ScriptedRunner::new(|ctx, _, _, _| {
+            Box::pin(async move { Err(ctx_error(ctx, "partial")) })
+        });
         let (sup, _e) = Supervisor::new(runner, test_budget());
         let ctx = Ctx::background().with_cancel();
         ctx.cancel();
         let result = sup
-            .run_agent_prompt(&ToolCtx::new(ctx), Path::new("."), "review", AgentMode::Work)
+            .run_agent_prompt(
+                &ToolCtx::new(ctx),
+                Path::new("."),
+                "review",
+                AgentMode::Work,
+            )
             .await;
         assert!(!result.ok);
         assert_eq!(result.code, ResultCode::Canceled);

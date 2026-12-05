@@ -460,7 +460,11 @@ impl Agent {
             call: CallMetadata::default(),
             conversation_generation,
         };
-        let (text, is_error) = self.run_prepared(tcx, &prepared).await.capped().into_parts();
+        let (text, is_error) = self
+            .run_prepared(tcx, &prepared)
+            .await
+            .capped()
+            .into_parts();
         self.emit(Event::ToolResult {
             call,
             text: text.clone(),
@@ -951,8 +955,9 @@ impl Agent {
                 .iter()
                 .map(|candidate| self.prepare_tool(candidate.clone()))
                 .collect();
-            let (processed, batch, steering) =
-                self.execute_prepared_calls(ctx, generation, &prepared).await;
+            let (processed, batch, steering) = self
+                .execute_prepared_calls(ctx, generation, &prepared)
+                .await;
             results.extend(batch);
             let canceled = ctx.err().is_some();
             if processed < prepared.len() || !steering.is_empty() || canceled {
@@ -1025,7 +1030,10 @@ impl Agent {
         generation: u64,
         calls: &[PreparedCall],
     ) -> Vec<ContentBlock> {
-        let runnable = calls.iter().filter(|call| call.runnable().is_some()).count();
+        let runnable = calls
+            .iter()
+            .filter(|call| call.runnable().is_some())
+            .count();
         if calls.len() < 2 || runnable < 2 {
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
@@ -1296,7 +1304,12 @@ async fn execute_tool(tool: &dyn Tool, tcx: &ToolCtx, name: &str, input: Input) 
     }
 }
 
-fn tool_call(block: &ContentBlock, group_id: &str, group_size: usize, group_pos: usize) -> ToolCall {
+fn tool_call(
+    block: &ContentBlock,
+    group_id: &str,
+    group_size: usize,
+    group_pos: usize,
+) -> ToolCall {
     ToolCall {
         name: block.name.clone(),
         args: block.input_or_empty(),

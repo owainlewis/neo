@@ -155,7 +155,10 @@ mod tests {
         assert_eq!(detect_content_type(b"\xFF\xD8\xFF\xE0"), "image/jpeg");
         assert_eq!(detect_content_type(b"GIF89a..."), "image/gif");
         assert_eq!(detect_content_type(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
-        assert_eq!(detect_content_type(b"\x00\x01\x02"), "application/octet-stream");
+        assert_eq!(
+            detect_content_type(b"\x00\x01\x02"),
+            "application/octet-stream"
+        );
     }
 
     #[test]

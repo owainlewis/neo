@@ -79,7 +79,9 @@ impl Action {
     }
 
     fn parse(text: &str) -> Option<Action> {
-        Action::ALL.into_iter().find(|action| action.as_str() == text)
+        Action::ALL
+            .into_iter()
+            .find(|action| action.as_str() == text)
     }
 }
 
@@ -292,7 +294,10 @@ mod tests {
         assert_eq!(err.message, "workflow start: missing id");
         assert!(events.try_recv().is_err());
         let out = tool
-            .run(&tcx(0), input(json!({"action": "complete", "id": " 2 ", "detail": "ok"})))
+            .run(
+                &tcx(0),
+                input(json!({"action": "complete", "id": " 2 ", "detail": "ok"})),
+            )
             .await
             .unwrap();
         assert_eq!(out, r#"{"action":"complete","ok":true}"#);

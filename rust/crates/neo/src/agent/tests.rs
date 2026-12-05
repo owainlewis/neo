@@ -289,7 +289,11 @@ impl Tool for ParallelProbeTool {
     fn parallel_safe(&self, _: &Input) -> bool {
         true
     }
-    fn run<'a>(&'a self, tcx: &'a ToolCtx, input: Input) -> BoxFuture<'a, Result<String, ToolError>> {
+    fn run<'a>(
+        &'a self,
+        tcx: &'a ToolCtx,
+        input: Input,
+    ) -> BoxFuture<'a, Result<String, ToolError>> {
         Box::pin(async move {
             {
                 let mut gauge = self.gauge.lock().unwrap();
@@ -413,7 +417,11 @@ impl Tool for MutatingTool {
     fn spec(&self) -> ToolSpec {
         spec("mutate")
     }
-    fn run<'a>(&'a self, _: &'a ToolCtx, mut input: Input) -> BoxFuture<'a, Result<String, ToolError>> {
+    fn run<'a>(
+        &'a self,
+        _: &'a ToolCtx,
+        mut input: Input,
+    ) -> BoxFuture<'a, Result<String, ToolError>> {
         Box::pin(async move {
             if let Some(opts) = input.get_mut("opts").and_then(|v| v.as_object_mut()) {
                 opts.insert("path".into(), json!("CLOBBERED"));
@@ -524,10 +532,9 @@ impl Provider for CancelAfterToolProvider {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Ok(tool_response(vec![tool_use_block("call_1", "block")]));
             }
-            Err(ctx.err().map_or_else(
-                || neo_llm::Error::msg("unexpected second call"),
-                Into::into,
-            ))
+            Err(ctx
+                .err()
+                .map_or_else(|| neo_llm::Error::msg("unexpected second call"), Into::into))
         })
     }
 }
@@ -839,8 +846,14 @@ async fn parallel_safe_calls_overlap_and_keep_source_order() {
     }
     match (&events[1], &events[2]) {
         (Event::ToolCall(a), Event::ToolCall(b)) => {
-            assert_eq!((a.tool_use_id.as_str(), a.group_pos, a.group_size), ("call_a", 0, 2));
-            assert_eq!((b.tool_use_id.as_str(), b.group_pos, b.group_size), ("call_b", 1, 2));
+            assert_eq!(
+                (a.tool_use_id.as_str(), a.group_pos, a.group_size),
+                ("call_a", 0, 2)
+            );
+            assert_eq!(
+                (b.tool_use_id.as_str(), b.group_pos, b.group_size),
+                ("call_b", 1, 2)
+            );
             assert_eq!(a.group_id, "parallel-1");
         }
         other => panic!("call events lost source order: {other:?}"),
@@ -1062,7 +1075,10 @@ async fn stores_bounded_bash_tool_result_before_transcript() {
     let result = agent.transcript()[2].content[0].content.clone();
     assert!(result.len() <= MAX_TOOL_RESULT_CONTENT_BYTES);
     for want in ["HEAD", "[bash output truncated:", "TAIL"] {
-        assert!(result.contains(want), "bounded bash result missing {want:?}");
+        assert!(
+            result.contains(want),
+            "bounded bash result missing {want:?}"
+        );
     }
     assert!(events
         .lock()
@@ -1144,7 +1160,11 @@ async fn transcript_returns_copy() {
 // Go: TestAgent_ProviderErrorLeavesTranscriptClean
 #[tokio::test]
 async fn provider_error_leaves_transcript_clean() {
-    let prov = FakeProvider::new(vec![tool_use("call_1", "echo", input(json!({"text": "x"})))]);
+    let prov = FakeProvider::new(vec![tool_use(
+        "call_1",
+        "echo",
+        input(json!({"text": "x"})),
+    )]);
     let agent = test_agent(prov, vec![Arc::new(EchoTool)]);
     let err = agent.send(&Ctx::background(), "hi").await.unwrap_err();
     assert_eq!(err.to_string(), "fake: no scripted response for call 2");
@@ -1409,7 +1429,10 @@ async fn approval_allows_tool() {
         Box::pin(async { Ok(true) })
     }));
     let agent = Agent::new(cfg);
-    assert_eq!(agent.send(&Ctx::background(), "ping").await.unwrap(), "done");
+    assert_eq!(
+        agent.send(&Ctx::background(), "ping").await.unwrap(),
+        "done"
+    );
     assert_paired(&agent.transcript());
     assert_eq!(agent.transcript()[2].content[0].content, "pong");
     let seen = seen.lock().unwrap();
@@ -1506,7 +1529,12 @@ async fn run_tool_uses_approval_and_does_not_mutate_transcript() {
     let agent = Agent::new(cfg);
 
     let (out, is_error) = agent
-        .run_tool(&Ctx::background(), 0, "bash", input(json!({"command": "date"})))
+        .run_tool(
+            &Ctx::background(),
+            0,
+            "bash",
+            input(json!({"command": "date"})),
+        )
         .await;
     assert!(!is_error);
     assert_eq!(out, "ok");
@@ -1590,7 +1618,10 @@ async fn counts_usage_from_unusable_compaction_response() {
         keep_recent: 1,
     }));
     let agent = Agent::new(cfg);
-    let err = agent.send(&Ctx::background(), "continue").await.unwrap_err();
+    let err = agent
+        .send(&Ctx::background(), "continue")
+        .await
+        .unwrap_err();
     assert_eq!(
         err.to_string(),
         "compact transcript: summarization returned no text"
@@ -1890,7 +1921,10 @@ async fn unknown_tool_is_serial_barrier() {
     assert!(results[2].is_error);
     assert_eq!(results[2].content, "unknown tool: missing");
     assert_eq!(
-        results.iter().map(|r| r.tool_use_id.as_str()).collect::<Vec<_>>(),
+        results
+            .iter()
+            .map(|r| r.tool_use_id.as_str())
+            .collect::<Vec<_>>(),
         ["before_a", "before_b", "unknown", "after_a", "after_b"]
     );
 }
@@ -2044,7 +2078,10 @@ fn stop_reasons_are_classified() {
         ("max_tokens", StopReason::MaxTokens),
         ("refusal", StopReason::Refusal),
         ("pause_turn", StopReason::PauseTurn),
-        ("model_context_window_exceeded", StopReason::ContextWindowExceeded),
+        (
+            "model_context_window_exceeded",
+            StopReason::ContextWindowExceeded,
+        ),
         ("anything_else", StopReason::Unknown),
     ] {
         assert_eq!(StopReason::parse(reason), want, "{reason}");

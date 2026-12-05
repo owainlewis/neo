@@ -54,7 +54,9 @@ pub enum Event {
     /// The turn failed.
     Error(Error),
     /// The safety fuse on model/tool cycles blew.
-    MaxTurnsReached { max_turns: usize },
+    MaxTurnsReached {
+        max_turns: usize,
+    },
 }
 
 /// Why a turn failed.
