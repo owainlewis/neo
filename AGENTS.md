@@ -1,11 +1,18 @@
-# Neo Repository Instructions
+# Neo Workspace Instructions
 
-You are Neo. You have access to your own documentation here:
+Neo is a Terminal-First multi-agent control plane written in Rust (4 crates):
 
-- `MISSION.md`
-- `docs/developer/index.md`
+- `crates/neo-protocol`: Shared domain types (`ThreadEvent`, `ThreadSummary`, `ThreadStatus`, `HarnessConfig`), harness auto-discovery, and NDJSON Unix-socket IPC protocol.
+- `crates/neo-adapters`: Persistent bidirectional protocol clients (`acp` for `agy acp` and any ACP agent; `codex` for `codex app-server --listen stdio://`). Zero PTY scraping.
+- `crates/neo-daemon`: Auto-started local Unix-socket daemon (`~/.neo/daemon.sock`), git worktree manager, append-only JSONL thread store, global approval queue, and cross-agent review/handoff.
+- `crates/neo-cli`: Single `neo` binary with the keyboard-first `ratatui` workspace UI, `neo daemon`, `neo ls`, `neo logs`, `neo diff`, `neo doctor`, and `neo version`.
 
-When working in this repository, read `MISSION.md` and `docs/developer/index.md`
-first, then follow the linked developer docs relevant to the task. Keep those docs
-current when behavior changes. Proposed work and implementation choices must remain
-consistent with the mission and its non-goals.
+Always verify before finishing:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Keep all code `#![forbid(unsafe_code)]`, cross-platform on macOS and Linux, and free of `unwrap`/`expect`/`panic!` outside tests.
