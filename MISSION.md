@@ -1,23 +1,26 @@
-# Neo Mission (Ultra-Minimalist Agent Harness)
+# Neo Mission
 
-## Purpose
+## Vision
 
-Neo is an ultra-minimalist coding agent harness written in Rust. It gives frontier models a ~180-word runtime description, one `bash` tool, editable context, and a per-turn resource meter, leaving strategy, tool composition, and memory management to the model.
+Neo is a minimal, fast coding agent written in Rust.
 
-## Priorities
+Frontier models do not need bloated tool suites, opaque compaction pipelines, or heavyweight runtimes. They need a fast execution loop, a sharp system prompt you control, minimalist tools, and clean extension points you can turn on or off without paying tax when you leave them off.
 
-In order:
+## Core Principles
 
-1. Minimal model-facing surface: `bash` as the sole default execution tool (with optional opt-in `subagent` via config), descriptive runtime prompt with zero workflow rules, editable provider-native `transcript.json` with safe rollback, and a per-turn token/cost/time meter.
-2. Minimal codebase: single Rust crate (`#![forbid(unsafe_code)]`), sub-10 ms startup, single static binary under 10 MB, zero background daemon or web/Electron stack.
-3. Practical auth: official OpenAI Sign in with ChatGPT (`neo login`) for ChatGPT Plus/Pro subscriptions, plus standard API keys for OpenAI, Anthropic, Gemini, OpenRouter, and OpenAI-compatible gateways.
-4. Boundary-first host safety: secret env scrubbing by default, folder trust before loading repo `AGENTS.md` or skills, optional `--worktree` git isolation, optional `--sandbox` (`sandbox-exec` / `bwrap`), and optional `pre_bash` hook.
-5. Composable CLI primitives: `neo view <path>` for images, `neo mcp` for lazy MCP without schema bloat, `neo -p` for headless/subagent runs, `neo acp` for ACP v1 clients, and `neo stats` for token-efficiency tracking.
+In priority order:
 
-## Non-goals
+1. **Minimal model-facing surface:** `bash` is the sole default tool. Optional tools such as `subagent` are explicitly toggled on or off. Context lives in editable, provider-native `transcript.json` with safe rollback to `transcript.last_good.json`, accompanied by a transparent per-turn token, cost, and elapsed-time meter.
+2. **Customizable system prompt:** The default runtime prompt (`src/prompt.md`) is ~180 words of plain runtime facts with zero workflow lectures. Users can replace or append to it globally (`~/.neo/prompt.md`), in config, per run via CLI flags, or live in the TUI (`/prompt`).
+3. **Modular, zero-VM plugins:** Plugins are plain directories with a `plugin.json` manifest bundling skills, lazy MCP servers, prompt snippets, hooks, or opt-in tool flags. Enabling or disabling a plugin takes effect immediately without embedding a JavaScript/WASM runtime or inflating the default tool schema.
+4. **Native speed and compact codebase:** Single Rust crate (`#![forbid(unsafe_code)]`), no `unwrap`/`expect`/`panic!` outside tests, sub-10 ms startup, stripped release binary under 10 MB, cross-platform on macOS and Linux.
+5. **Boundary-first host safety:** Secret environment variables are scrubbed from `bash` by default, repository `AGENTS.md`, skills, and plugins require explicit folder trust, and `--worktree`, `--sandbox` (`sandbox-exec` / `bwrap`), and bounded `pre_bash` hooks isolate execution without approval-popup fatigue.
+6. **Practical multi-provider auth and composability:** Official OpenAI Sign in with ChatGPT (`neo login`) plus standard API keys for OpenAI, Anthropic, Gemini, OpenRouter, and compatible gateways; composable primitives (`neo view`, `neo mcp`, `neo -p`, `neo acp`, `neo doctor`, `neo stats`).
 
-- No specialized file-edit, read, grep, glob, todo, or plan tools (`subagent` is the sole opt-in config tool).
+## Non-Goals
+
+- No specialized file-read, file-edit, grep, glob, todo, or plan tools in the core agent loop.
 - No automatic context compaction or progress-nagging reminders.
-- No background daemon, web UI, or Electron desktop app.
-- No unauthorized consumer OAuth scraping for Claude Pro/Max or Google AI Ultra.
+- No embedded JavaScript/TypeScript plugin VM, background daemon, web UI, or Electron desktop shell.
+- No unauthorized consumer OAuth scraping for third-party subscription plans.
 - No per-command interactive approval popups.

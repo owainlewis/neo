@@ -5,6 +5,7 @@ pub mod agent;
 pub mod auth;
 pub mod bash;
 pub mod mcp;
+pub mod plugins;
 pub mod providers;
 pub mod repl;
 pub mod session;

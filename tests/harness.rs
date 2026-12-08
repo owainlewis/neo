@@ -1461,3 +1461,303 @@ fn cross_provider_transcript_conversion_and_skill_slash_commands() {
     assert!(prompt.contains("src/auth.rs"));
     assert!(!prompt.contains("description:"));
 }
+
+#[tokio::test]
+async fn custom_system_prompt_resolution_append_and_live_agent_delivery() {
+    use neo::session::{render_system_prompt, resolve_base_system_prompt};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+
+    // 1. Built-in default when no overrides exist.
+    let mut cfg = Config {
+        workdir: workdir.clone(),
+        ..Config::default()
+    };
+    let (base, src) = resolve_base_system_prompt(&home, &cfg).unwrap();
+    assert_eq!(src, "built-in default");
+    assert!(base.contains("{tools_line}"));
+
+    // 2. ~/.neo/prompt.md auto-discovery.
+    fs::write(home.join("prompt.md"), "Global custom prompt. {tools_line}").unwrap();
+    let (base, src) = resolve_base_system_prompt(&home, &cfg).unwrap();
+    assert!(src.contains("prompt.md"));
+    assert!(base.contains("Global custom prompt."));
+
+    // 3. Explicit system_prompt_file overrides ~/.neo/prompt.md, and missing file errors loudly.
+    let custom_file = workdir.join("team-prompt.md");
+    fs::write(&custom_file, "Team file prompt at {transcript_path}.").unwrap();
+    cfg.system_prompt_file = Some(PathBuf::from("team-prompt.md"));
+    let (base, src) = resolve_base_system_prompt(&home, &cfg).unwrap();
+    assert!(src.contains("team-prompt.md"));
+    assert!(base.contains("Team file prompt"));
+
+    cfg.system_prompt_file = Some(PathBuf::from("does-not-exist.md"));
+    assert!(resolve_base_system_prompt(&home, &cfg).is_err());
+
+    // 4. Inline system_prompt overrides file, plus append & plugin snippets render cleanly.
+    cfg.system_prompt = Some("Inline override. {tools_line} via {neo_bin}".into());
+    let (base, src) = resolve_base_system_prompt(&home, &cfg).unwrap();
+    assert_eq!(src, "config (inline)");
+    cfg.system_prompt_append = Some("Always write concise diffs.".into());
+    let rendered = render_system_prompt(
+        &base,
+        &cfg,
+        &[("my-plugin".into(), "Plugin guidance here.".into())],
+        "Tools: bash, subagent.",
+        &workdir.join("transcript.json"),
+        "/usr/local/bin/neo",
+    );
+    assert!(rendered.contains("Inline override. Tools: bash, subagent. via /usr/local/bin/neo"));
+    assert!(rendered.contains("Always write concise diffs."));
+    assert!(rendered.contains("<plugin name=\"my-plugin\">\nPlugin guidance here.\n</plugin>"));
+
+    // 5. End-to-end mock API call verifies custom prompt + append reach the provider request.
+    let resp_sse = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Prompt received." }]
+                }],
+                "usage": { "input_tokens": 20, "output_tokens": 5 }
+            }
+        })
+    );
+    let (base_url, reqs) = spawn_mock_server(vec![MockResponse {
+        status: 200,
+        content_type: "text/event-stream",
+        body: resp_sse,
+    }])
+    .await;
+
+    let mut live_cfg = Config {
+        provider: "openai-responses".into(),
+        model: "gpt-6-astra".into(),
+        api_base: base_url,
+        auth: "none".into(),
+        workdir: workdir.clone(),
+        system_prompt: Some("Custom agent persona. {tools_line}".into()),
+        system_prompt_append: Some("Extra rule: stay brief.".into()),
+        ..Config::default()
+    };
+    live_cfg.tools = vec!["bash".into()];
+
+    let sdir = new_session_dir(&home).unwrap();
+    let mut agent = Agent::open(home.clone(), sdir, live_cfg).unwrap();
+    let (_tx, mut rx) = watch::channel(false);
+    let mut noop = |_: AgentEvent| {};
+    let turn = agent
+        .submit("hello", false, &[], &mut noop, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "done");
+    assert_eq!(turn.reply, "Prompt received.");
+
+    let captured = reqs.lock().unwrap();
+    let instructions = captured[0].body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Custom agent persona. Tool: bash."));
+    assert!(instructions.contains("Extra rule: stay brief."));
+}
+
+#[test]
+fn plugins_discovery_trust_toggle_capabilities_and_path_containment() {
+    use neo::plugins::{
+        active_plugins, discover_plugins, effective_mcp_servers, effective_plugin_prompts,
+        effective_pre_bash_hook, effective_skills, effective_tools, resolve_inside_dir,
+        scaffold_plugin,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Scaffold a user plugin and verify files + discovery.
+    let pdir = scaffold_plugin(&home, "alpha").unwrap();
+    assert!(pdir.join("plugin.json").is_file());
+    fs::write(pdir.join("prompt.md"), "Alpha prompt instructions.").unwrap();
+    let hook_path = pdir.join("hook.sh");
+    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        pdir.join("plugin.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "alpha",
+            "version": "1.0.0",
+            "description": "Alpha plugin",
+            "prompt": "prompt.md",
+            "skills_dir": "skills",
+            "tools": ["subagent"],
+            "pre_bash_hook": "hook.sh",
+            "mcp_servers": {
+                "alpha-mcp": { "command": "echo", "args": ["ok"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Add a project plugin + a broken plugin + a traversal attempt.
+    let proj_plugin = repo.join(".neo/plugins/beta");
+    fs::create_dir_all(&proj_plugin).unwrap();
+    fs::write(
+        proj_plugin.join("plugin.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "beta",
+            "prompt_append": "Beta repo guidance.",
+            "mcp_servers": {
+                "beta-mcp": { "url": "http://127.0.0.1:9999/mcp" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let broken_plugin = home.join("plugins/broken");
+    fs::create_dir_all(&broken_plugin).unwrap();
+    fs::write(broken_plugin.join("plugin.json"), "{ invalid json").unwrap();
+
+    // Path containment must reject traversal outside plugin directory.
+    fs::write(tmp.path().join("outside.txt"), "secret").unwrap();
+    assert!(resolve_inside_dir(&pdir, "../outside.txt").is_none());
+    assert!(resolve_inside_dir(&pdir, "/etc/passwd").is_none());
+    assert!(resolve_inside_dir(&pdir, "prompt.md").is_some());
+
+    let mut cfg = Config {
+        workdir: repo.clone(),
+        ..Config::default()
+    };
+
+    // Untrusted repo does NOT load project plugin `beta`.
+    let untrusted = discover_plugins(&home, &repo, false, &cfg);
+    assert!(untrusted.iter().any(|p| p.name == "alpha" && p.enabled));
+    assert!(
+        untrusted
+            .iter()
+            .any(|p| p.name == "broken" && p.load_error.is_some())
+    );
+    assert!(!untrusted.iter().any(|p| p.name == "beta"));
+
+    // Trusted repo loads both `alpha` and `beta`.
+    let trusted_active = active_plugins(&home, &repo, true, &cfg);
+    assert_eq!(trusted_active.len(), 2);
+
+    // Capabilities merge cleanly when enabled.
+    let tools = effective_tools(&cfg, &trusted_active);
+    assert!(tools.contains(&"bash".to_string()));
+    assert!(tools.contains(&"subagent".to_string()));
+    assert!(effective_pre_bash_hook(&cfg, &trusted_active).is_some());
+    let prompts = effective_plugin_prompts(&trusted_active);
+    assert_eq!(prompts.len(), 2);
+    let skills = effective_skills(&home, &repo, true, &cfg);
+    assert!(
+        skills
+            .iter()
+            .any(|s| s.name == "alpha-example" && s.scope == "plugin")
+    );
+    let mcps = effective_mcp_servers(&home, &repo, true, &cfg);
+    assert!(mcps.contains_key("alpha-mcp"));
+    assert!(mcps.contains_key("beta-mcp"));
+
+    // Disabling `alpha` immediately removes its tools, hook, skills, MCP, and prompt snippet.
+    cfg.disable_plugin("alpha");
+    let after_disable = active_plugins(&home, &repo, true, &cfg);
+    assert_eq!(after_disable.len(), 1);
+    assert_eq!(after_disable[0].name, "beta");
+    assert_eq!(
+        effective_tools(&cfg, &after_disable),
+        vec!["bash".to_string()]
+    );
+    assert!(effective_pre_bash_hook(&cfg, &after_disable).is_none());
+    assert!(
+        !effective_skills(&home, &repo, true, &cfg)
+            .iter()
+            .any(|s| s.name == "alpha-example")
+    );
+    assert!(!effective_mcp_servers(&home, &repo, true, &cfg).contains_key("alpha-mcp"));
+
+    // Re-enabling restores it.
+    cfg.enable_plugin("alpha");
+    assert_eq!(active_plugins(&home, &repo, true, &cfg).len(), 2);
+}
+
+#[test]
+fn cli_prompt_plugins_tools_doctor_and_sessions_smoke() {
+    let bin = env!("CARGO_BIN_EXE_neo");
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("neo-home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .env("NEO_HOME", &home)
+            .current_dir(&workdir)
+            .output()
+            .unwrap()
+    };
+
+    // Prompt init, show, reset.
+    let out = run(&["prompt", "init"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(home.join("prompt.md").is_file());
+
+    let out = run(&["prompt"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("source:"));
+    assert!(stdout.contains("Tool: bash."));
+
+    // Tools enable/disable.
+    let out = run(&["tools", "enable", "subagent"]);
+    assert!(out.status.success());
+    let out = run(&["tools"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[on ] subagent"));
+    let out = run(&["tools", "disable", "subagent"]);
+    assert!(out.status.success());
+
+    // Plugins init, list, disable, enable, info.
+    let out = run(&["plugins", "init", "demo"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["plugins"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("demo"));
+    let out = run(&["plugins", "disable", "demo"]);
+    assert!(out.status.success());
+    let out = run(&["plugins", "info", "demo"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("status:      disabled"));
+    let out = run(&["plugins", "enable", "demo"]);
+    assert!(out.status.success());
+
+    // Doctor and sessions.
+    let out = run(&["doctor"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = String::from_utf8_lossy(&out.stdout);
+    assert!(doc.contains("neo doctor"));
+    assert!(doc.contains("plugins:  1 enabled / 1 discovered"));
+    assert!(doc.contains("bash:     ok"));
+
+    let out = run(&["sessions"]);
+    assert!(out.status.success());
+}

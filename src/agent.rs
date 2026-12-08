@@ -9,13 +9,18 @@ use uuid::Uuid;
 
 use crate::auth::{AuthStore, CredentialKind, USAGE_URL, now_unix};
 use crate::bash::{BashOptions, run_bash};
+use crate::plugins::{
+    active_plugins, effective_mcp_servers, effective_plugin_prompts, effective_pre_bash_hook,
+    effective_skills, effective_tools,
+};
 use crate::providers::{
     ApiError, ModelResponse, ProviderKind, SendRequest, StreamDelta, convert_transcript,
     default_context_window, model_cost_usd,
 };
 use crate::session::{
-    Config, PendingImage, SessionMeta, append_journal, build_context_block, default_neo_bin,
-    ensure_session_layout, record_trace, sha256_hex, take_pending_images, trace_dir, write_atomic,
+    Config, PendingImage, SessionMeta, append_journal, build_context_block_with_skills,
+    default_neo_bin, ensure_session_layout, record_trace, render_system_prompt,
+    resolve_base_system_prompt, sha256_hex, take_pending_images, trace_dir, write_atomic,
 };
 use crate::{DEFAULT_PROMPT, NeoError, Result};
 
@@ -77,6 +82,7 @@ pub struct Agent {
     pub cfg: Config,
     pub meta: SessionMeta,
     pub prompt: String,
+    pub prompt_source: String,
     pub items: Vec<Value>,
     pub neo_bin: String,
     pub store: AuthStore,
@@ -131,6 +137,7 @@ impl Agent {
             cfg,
             meta: SessionMeta::new(&Config::default()),
             prompt: String::new(),
+            prompt_source: "built-in default".to_string(),
             items: Vec::new(),
             neo_bin,
             store,
@@ -150,11 +157,16 @@ impl Agent {
         if !resumed {
             agent.meta = SessionMeta::new(&agent.cfg);
             agent.save_config()?;
-            agent.write_default_prompt()?;
+            agent.write_initial_prompt()?;
         } else {
             agent.context_injected = !agent.items.is_empty();
             agent.meta.model = agent.cfg.model.clone();
             agent.meta.provider = agent.cfg.provider.clone();
+            if agent.cfg.system_prompt.is_some() || agent.cfg.system_prompt_file.is_some() {
+                agent.rewrite_session_prompt()?;
+            } else if let Ok((_, src)) = resolve_base_system_prompt(&agent.home, &agent.cfg) {
+                agent.prompt_source = src;
+            }
         }
         agent.load_prompt();
         if resumed {
@@ -233,30 +245,57 @@ impl Agent {
         write_atomic(&self.session_dir.join("config.json"), &bytes)
     }
 
-    fn write_default_prompt(&self) -> Result<()> {
+    fn write_initial_prompt(&mut self) -> Result<()> {
         let p = self.session_dir.join("prompt.md");
+        let (base, source) = resolve_base_system_prompt(&self.home, &self.cfg)?;
+        self.prompt_source = source;
         if !p.exists() {
-            write_atomic(&p, DEFAULT_PROMPT.as_bytes())?;
+            write_atomic(&p, base.as_bytes())?;
         }
         Ok(())
+    }
+
+    pub fn rewrite_session_prompt(&mut self) -> Result<()> {
+        let (base, source) = resolve_base_system_prompt(&self.home, &self.cfg)?;
+        self.prompt_source = source;
+        write_atomic(&self.session_dir.join("prompt.md"), base.as_bytes())?;
+        self.load_prompt();
+        Ok(())
+    }
+
+    pub fn effective_tools_for_session(&self) -> Vec<String> {
+        let plugins = active_plugins(&self.home, &self.cfg.workdir, self.trusted_dir, &self.cfg);
+        let mut tools = effective_tools(&self.cfg, &plugins);
+        if self.depth >= self.cfg.max_subagent_depth {
+            tools.retain(|t| t != "subagent");
+        }
+        tools
+    }
+
+    pub fn set_trusted(&mut self, trusted: bool) {
+        self.trusted_dir = trusted;
+        self.load_prompt();
     }
 
     pub fn load_prompt(&mut self) {
         let raw = fs::read_to_string(self.session_dir.join("prompt.md"))
             .unwrap_or_else(|_| DEFAULT_PROMPT.to_string());
-        let tools_line =
-            if self.cfg.has_tool("subagent") && self.depth < self.cfg.max_subagent_depth {
-                "Tools: bash, subagent."
-            } else {
-                "Tool: bash."
-            };
-        self.prompt = raw
-            .replace("{tools_line}", tools_line)
-            .replace(
-                "{transcript_path}",
-                &self.transcript_path().display().to_string(),
-            )
-            .replace("{neo_bin}", &self.neo_bin);
+        let plugins = active_plugins(&self.home, &self.cfg.workdir, self.trusted_dir, &self.cfg);
+        let tools = self.effective_tools_for_session();
+        let tools_line = if tools.iter().any(|t| t == "subagent") {
+            "Tools: bash, subagent."
+        } else {
+            "Tool: bash."
+        };
+        let plugin_prompts = effective_plugin_prompts(&plugins);
+        self.prompt = render_system_prompt(
+            &raw,
+            &self.cfg,
+            &plugin_prompts,
+            tools_line,
+            &self.transcript_path(),
+            &self.neo_bin,
+        );
     }
 
     fn load_state(&mut self) -> bool {
@@ -433,16 +472,21 @@ impl Agent {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<TurnResult> {
         self.trusted_dir = trusted_dir;
+        self.load_prompt();
         self.load_transcript_if_edited("between turns", on_event);
         self.flush_notes();
 
         let full_text = if !self.context_injected {
             self.context_injected = true;
-            let mcp_names: Vec<String> = self.cfg.mcp_servers.keys().cloned().collect();
-            let ctx = build_context_block(
+            let skills = effective_skills(&self.home, &self.cfg.workdir, trusted_dir, &self.cfg);
+            let mcp_map =
+                effective_mcp_servers(&self.home, &self.cfg.workdir, trusted_dir, &self.cfg);
+            let mcp_names: Vec<String> = mcp_map.keys().cloned().collect();
+            let ctx = build_context_block_with_skills(
                 &self.home,
                 &self.cfg.workdir,
                 trusted_dir,
+                &skills,
                 &mcp_names,
                 &self.neo_bin,
             );
@@ -749,7 +793,8 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<Vec<(String, String)>> {
-        if !self.cfg.has_tool("subagent") || self.depth >= self.cfg.max_subagent_depth {
+        let effective = self.effective_tools_for_session();
+        if !effective.iter().any(|t| t == "subagent") || self.depth >= self.cfg.max_subagent_depth {
             return Ok(calls
                 .iter()
                 .map(|c| {
@@ -978,6 +1023,7 @@ impl Agent {
             command: command.to_string(),
         });
 
+        let plugins = active_plugins(&self.home, &self.cfg.workdir, self.trusted_dir, &self.cfg);
         let opts = BashOptions {
             workdir: self.cfg.workdir.clone(),
             session_dir: self.session_dir.clone(),
@@ -986,7 +1032,7 @@ impl Agent {
             max_output_chars: self.cfg.tool_output_max_chars,
             sandbox: self.cfg.sandbox,
             allow_env: self.cfg.allow_env.clone(),
-            pre_bash_hook: self.cfg.pre_bash_hook.clone(),
+            pre_bash_hook: effective_pre_bash_hook(&self.cfg, &plugins),
         };
 
         let outcome = run_bash(
@@ -1050,8 +1096,10 @@ impl Agent {
                 .map_err(|e| ApiError::http(401, e.to_string(), None))?;
             force_refresh = false;
 
+            let mut req_cfg = self.cfg.clone();
+            req_cfg.tools = self.effective_tools_for_session();
             let req = SendRequest {
-                cfg: &self.cfg,
+                cfg: &req_cfg,
                 session_id: &self.meta.session_id,
                 prompt: &self.prompt,
                 items: &self.items,

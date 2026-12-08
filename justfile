@@ -7,11 +7,43 @@ fmt:
 
 check:
     cargo fmt --all --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    cargo test --locked --workspace
+    bash -n install.sh
+    bash -n scripts/test-install.sh
 
 build:
-    cargo build --release
+    cargo build --release --locked
+
+install: build
+    @bin_dir="${NEO_BIN_DIR:-$HOME/.local/bin}"; \
+    mkdir -p "$bin_dir"; \
+    install -m 0755 target/release/neo "$bin_dir/neo"; \
+    echo "installed $bin_dir/neo ($("$bin_dir/neo" version))"
+
+package: build
+    @version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/'); \
+    host=$(rustc -vV | awk '/^host:/ { print $2 }'); \
+    rm -rf dist && mkdir -p dist; \
+    cp target/release/neo dist/neo; \
+    strip dist/neo; \
+    if [ "$(uname -s)" = "Darwin" ]; then codesign --force --sign - dist/neo; fi; \
+    ./dist/neo version >/dev/null; \
+    bytes=$(wc -c < dist/neo | tr -d '[:space:]'); \
+    max=$((10 * 1024 * 1024)); \
+    test "$bytes" -le "$max"; \
+    archive="neo-v${version}-${host}.tar.gz"; \
+    tar -C dist -czf "dist/${archive}" neo; \
+    rm -f dist/neo; \
+    if command -v sha256sum >/dev/null 2>&1; then \
+      (cd dist && sha256sum "${archive}" > checksums.txt); \
+    else \
+      (cd dist && shasum -a 256 "${archive}" > checksums.txt); \
+    fi; \
+    echo "packaged dist/${archive} ($bytes bytes stripped)"
+
+test-install:
+    ./scripts/test-install.sh
 
 budgets: build
     @bytes=$(wc -c < target/release/neo | tr -d '[:space:]'); \
