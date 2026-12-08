@@ -1,11 +1,23 @@
 # Neo Workspace Instructions
 
-Neo is a Terminal-First multi-agent control plane written in Rust (4 crates):
+Neo is a single-crate ultra-minimalist coding agent harness written in Rust (`src/`):
 
-- `crates/neo-protocol`: Shared domain types (`ThreadEvent`, `ThreadSummary`, `ThreadStatus`, `HarnessConfig`), harness auto-discovery, and NDJSON Unix-socket IPC protocol.
-- `crates/neo-adapters`: Persistent bidirectional protocol clients (`acp` for `agy acp` and any ACP agent; `codex` for `codex app-server --listen stdio://`). Zero PTY scraping.
-- `crates/neo-daemon`: Auto-started local Unix-socket daemon (`~/.neo/daemon.sock`), git worktree manager, append-only JSONL thread store, global approval queue, and cross-agent review/handoff.
-- `crates/neo-cli`: Single `neo` binary with the keyboard-first `ratatui` workspace UI, `neo daemon`, `neo ls`, `neo logs`, `neo diff`, `neo doctor`, and `neo version`.
+- `src/prompt.md`: ~180-word purely descriptive runtime prompt. Do not add workflow rules or behavioral lectures.
+- `src/auth.rs`: Official OpenAI Sign in with ChatGPT (PKCE loopback OAuth via `dynamic_agent_client`) and local API key storage (`~/.neo/auth.json`, mode `0600`).
+- `src/session.rs`: Session layout (`~/.neo/sessions/<id>/`), config, folder trust, `AGENTS.md` / skills injection, optional `--worktree`, out-of-band traces, and stats.
+- `src/bash.rs`: The default execution tool (`bash -c`), process-group isolation and timeout kill, output spooling + middle truncation, default secret env scrubbing, optional OS sandbox (`sandbox-exec` / `bwrap`), and bounded `pre_bash` hook.
+- `src/providers/`: Direct streaming HTTP+SSE clients for OpenAI Responses, Anthropic Messages, and OpenAI-compatible Chat Completions.
+- `src/agent.rs`: Single ReAct loop, editable `transcript.json` with SHA check and `transcript.last_good.json` rollback, `repair_tool_pairs`, image attachment ingestion, and per-turn meter line.
+- `src/repl.rs`: Minimal transparent-background `ratatui` TUI (lambda prompt, 3-zone layout, streaming Markdown, slash commands and skills).
+- `src/mcp.rs`: Lazy CLI MCP client (`neo mcp tools` / `neo mcp call`), never injected into tool schemas.
+- `src/acp.rs`: Thin ACP v1 stdio server (`neo acp`).
+
+Rules:
+
+- Use Machinist (`machinist` MCP `run_job` on `owainlewis/neo`) to build code changes into pull requests rather than making direct ad-hoc edits on `main`.
+- Keep `bash` as the sole default tool (`subagent` is opt-in via config only). Never add file-edit/read/grep/todo/plan tools, automatic compaction, progress reminders, or approval prompts.
+- Keep the single crate compact, `#![forbid(unsafe_code)]`, cross-platform on macOS and Linux, and free of `unwrap`/`expect`/`panic!` outside tests.
+- Never call live LLM APIs from tests; use local mock HTTP/SSE servers.
 
 Always verify before finishing:
 
@@ -14,5 +26,3 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-
-Keep all code `#![forbid(unsafe_code)]`, cross-platform on macOS and Linux, and free of `unwrap`/`expect`/`panic!` outside tests.

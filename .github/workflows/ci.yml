@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - minimal-harness
       - v2-workspace
   pull_request:
 
@@ -39,7 +40,7 @@ jobs:
 
       - name: Release build and budgets
         run: |
-          cargo build --release -p neo-cli
+          cargo build --release
           bytes=$(wc -c < target/release/neo | tr -d '[:space:]')
           max=$((10 * 1024 * 1024))
           echo "stripped_binary_bytes=$bytes budget=$max"

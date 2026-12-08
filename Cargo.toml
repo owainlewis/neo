@@ -1,46 +1,46 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/neo-protocol",
-    "crates/neo-adapters",
-    "crates/neo-daemon",
-    "crates/neo-cli",
-]
-
-[workspace.package]
-version = "2.0.0-alpha.2"
+[package]
+name = "neo"
+version = "3.0.0-alpha.1"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/owainlewis/neo"
+description = "Ultra-minimalist coding agent harness in Rust"
 
-[workspace.lints.rust]
+[lib]
+name = "neo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neo"
+path = "src/main.rs"
+
+[lints.rust]
 unsafe_code = "forbid"
 
-[workspace.lints.clippy]
+[lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
-[workspace.dependencies]
-neo-protocol = { path = "crates/neo-protocol" }
-neo-adapters = { path = "crates/neo-adapters" }
-neo-daemon = { path = "crates/neo-daemon" }
-
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "io-std", "signal", "fs", "net"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml_ng = "0.10"
-thiserror = "2"
+[dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-fastrand = "2"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+futures-util = "0.3"
+getrandom = "0.3"
+nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "io-std", "signal", "fs", "net"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
 tempfile = "3"
 
 [profile.release]

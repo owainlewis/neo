@@ -1,24 +1,23 @@
-# Neo Mission (Terminal-First Agent Control Plane)
+# Neo Mission (Ultra-Minimalist Agent Harness)
 
 ## Purpose
 
-Neo is a fast, keyboard-first terminal control plane for coding agents written in
-Rust. It lets developers run Antigravity (`agy acp`), Codex (`codex app-server`),
-and any future ACP-compliant coding agent through one unified terminal workspace,
-using existing local subscriptions with zero switching cost.
+Neo is an ultra-minimalist coding agent harness written in Rust. It gives frontier models a ~180-word runtime description, one `bash` tool, editable context, and a per-turn resource meter, leaving strategy, tool composition, and memory management to the model.
 
 ## Priorities
 
 In order:
 
-1. Structured bidirectional protocols over stdio (`ACP`, `codex app-server`), never PTY scraping.
-2. Zero switching cost across harnesses: one UI, one keymap, one approval inbox, one diff viewer.
-3. Persistent local Unix-socket daemon (`neo daemon`) so closing a terminal or SSH never kills running threads.
-4. Isolated git worktrees per thread with live diff stats, unified diffs, checkpoints, and cross-agent review or handoff.
-5. Tiny single native Rust binary (`#![forbid(unsafe_code)]`) with sub-10 ms CLI startup and low memory.
+1. Minimal model-facing surface: `bash` as the sole default execution tool (with optional opt-in `subagent` via config), descriptive runtime prompt with zero workflow rules, editable provider-native `transcript.json` with safe rollback, and a per-turn token/cost/time meter.
+2. Minimal codebase: single Rust crate (`#![forbid(unsafe_code)]`), sub-10 ms startup, single static binary under 10 MB, zero background daemon or web/Electron stack.
+3. Practical auth: official OpenAI Sign in with ChatGPT (`neo login`) for ChatGPT Plus/Pro subscriptions, plus standard API keys for OpenAI, Anthropic, Gemini, OpenRouter, and OpenAI-compatible gateways.
+4. Boundary-first host safety: secret env scrubbing by default, folder trust before loading repo `AGENTS.md` or skills, optional `--worktree` git isolation, optional `--sandbox` (`sandbox-exec` / `bwrap`), and optional `pre_bash` hook.
+5. Composable CLI primitives: `neo view <path>` for images, `neo mcp` for lazy MCP without schema bloat, `neo -p` for headless/subagent runs, `neo acp` for ACP v1 clients, and `neo stats` for token-efficiency tracking.
 
 ## Non-goals
 
-- Neo does not re-implement an LLM API harness or proxy private OAuth tokens.
-- Neo does not replace headless batch CI job runners like Machinist.
-- Neo does not bundle Electron, a web server, or mobile apps.
+- No specialized file-edit, read, grep, glob, todo, or plan tools (`subagent` is the sole opt-in config tool).
+- No automatic context compaction or progress-nagging reminders.
+- No background daemon, web UI, or Electron desktop app.
+- No unauthorized consumer OAuth scraping for Claude Pro/Max or Google AI Ultra.
+- No per-command interactive approval popups.
