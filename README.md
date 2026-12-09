@@ -125,7 +125,7 @@ Slash commands:
 | `/sandbox [--save]` | Toggle OS write sandbox |
 | `/verbose` | Toggle bash command and output previews |
 | `/sessions` | List recent sessions for this directory |
-| `/context` | Show `transcript.json` path, item count, tokens, and edits |
+| `/context` | Show `transcript.json` path, item count, tokens, edits, and active instruction files |
 | `/stats` | Show full session meter |
 | `/login` | Sign in with ChatGPT |
 | `/new` / `/clear` / `/help` / `/exit` | Session and viewport controls |

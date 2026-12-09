@@ -109,7 +109,7 @@ Every field is optional (`name` defaults to the directory name):
 Capabilities when enabled:
 
 - `prompt` / `prompt_append`: appended to the system prompt in a `<plugin name="...">` block (capped at 10,000 chars per plugin).
-- `skills_dir`: defaults to `skills`; every `<skills_dir>/<skill>/SKILL.md` is indexed for the model and runnable via `/<skill> [args]` in the TUI.
+- `skills_dir`: defaults to `skills`; every `<skills_dir>/<skill>/SKILL.md` is listed by `/skills` and runnable via `/<skill> [args]` in the TUI.
 - `mcp_servers`: merged into `neo mcp servers | tools | call` (entries in `~/.neo/config.json` take precedence on name collisions).
 - `tools`: optional built-in tools to activate while the plugin is enabled (e.g. `subagent`).
 - `pre_bash_hook`: executable script run before `bash` commands if `config.pre_bash_hook` is unset.
@@ -122,7 +122,9 @@ Skills are plain Markdown files stored at:
 2. `<repo>/.neo/skills/<name>/SKILL.md` (project scope, requires trust; overrides user)
 3. `<plugin>/skills/<name>/SKILL.md` (plugin scope, active while plugin is enabled)
 
-Optional YAML frontmatter `description` populates `/skills` and the model's lazy `<skills>` index:
+Skills are explicit-only by design: they run solely when you invoke `/<name> [args]`, and are never auto-injected into the model's `<context>`, so an unrelated skill cannot hijack an ordinary prompt. Use `/skills` to list them and `/context` to see which instruction files (`~/.neo/AGENTS.md`, trusted project `agents_file`) are active.
+
+Optional YAML frontmatter `description` populates `/skills`:
 
 ```markdown
 ---

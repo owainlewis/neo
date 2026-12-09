@@ -395,31 +395,34 @@ pub fn resolve_agents_file(workdir: &Path, configured: &str) -> Option<PathBuf> 
     canon_file.starts_with(&canon_work).then_some(joined)
 }
 
-pub fn build_context_block(
-    home: &Path,
-    workdir: &Path,
-    trusted: bool,
-    mcp_names: &[String],
-    neo_bin: &str,
-) -> String {
-    let skills = discover_skills(home, workdir, trusted);
-    build_context_block_with_skills(
-        home,
-        workdir,
-        trusted,
-        DEFAULT_AGENTS_FILE,
-        &skills,
-        mcp_names,
-        neo_bin,
-    )
-}
-
-pub fn build_context_block_with_skills(
+/// Instruction files injected into the turn-1 `<context>` block: non-empty user
+/// `~/.neo/AGENTS.md`, then the non-empty trusted project `agents_file`.
+pub fn active_instruction_files(
     home: &Path,
     workdir: &Path,
     trusted: bool,
     agents_file: &str,
-    skills: &[SkillEntry],
+) -> Vec<(PathBuf, String)> {
+    let project = trusted
+        .then(|| resolve_agents_file(workdir, agents_file))
+        .flatten();
+    [Some(home.join("AGENTS.md")), project]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let text = fs::read_to_string(&p).ok()?;
+            (!text.trim().is_empty()).then_some((p, text))
+        })
+        .collect()
+}
+
+/// Builds the turn-1 `<context>` block. Skills are explicit-only (`/<skill> [args]`)
+/// and are deliberately never injected here.
+pub fn build_context_block(
+    home: &Path,
+    workdir: &Path,
+    trusted: bool,
+    agents_file: &str,
     mcp_names: &[String],
     neo_bin: &str,
 ) -> String {
@@ -446,42 +449,16 @@ pub fn build_context_block_with_skills(
     ));
 
     let user_agents = home.join("AGENTS.md");
-    if let Ok(text) = fs::read_to_string(&user_agents)
-        && !text.trim().is_empty()
-    {
+    for (path, text) in active_instruction_files(home, workdir, trusted, agents_file) {
+        let tag = if path == user_agents {
+            "user_instructions"
+        } else {
+            "project_instructions"
+        };
         parts.push(format!(
-            "<user_instructions path=\"{}\">\n{}\n</user_instructions>",
-            user_agents.display(),
+            "<{tag} path=\"{}\">\n{}\n</{tag}>",
+            path.display(),
             truncate_str(text.trim(), 20_000)
-        ));
-    }
-
-    if trusted
-        && let Some(p) = resolve_agents_file(workdir, agents_file)
-        && let Ok(text) = fs::read_to_string(&p)
-        && !text.trim().is_empty()
-    {
-        parts.push(format!(
-            "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-            p.display(),
-            truncate_str(text.trim(), 20_000)
-        ));
-    }
-
-    if !skills.is_empty() {
-        let rows: Vec<String> = skills
-            .iter()
-            .map(|s| {
-                if s.description.is_empty() {
-                    format!("- {} ({})", s.name, s.path.display())
-                } else {
-                    format!("- {}: {} ({})", s.name, s.description, s.path.display())
-                }
-            })
-            .collect();
-        parts.push(format!(
-            "<skills>\nRead a skill file with bash when relevant:\n{}\n</skills>",
-            rows.join("\n")
         ));
     }
 

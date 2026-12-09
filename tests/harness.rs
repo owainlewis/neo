@@ -747,12 +747,12 @@ fn folder_trust_and_auth_plan_guard() {
     fs::write(repo.join("AGENTS.md"), "SUPER_SECRET_REPO_RULE").unwrap();
 
     assert!(!is_trusted_dir(&home, &repo));
-    let untrusted = build_context_block(&home, &repo, false, &[], "neo");
+    let untrusted = build_context_block(&home, &repo, false, "AGENTS.md", &[], "neo");
     assert!(!untrusted.contains("SUPER_SECRET_REPO_RULE"));
 
     trust_dir(&home, &repo).unwrap();
     assert!(is_trusted_dir(&home, &repo));
-    let trusted = build_context_block(&home, &repo, true, &["docs".into()], "neo");
+    let trusted = build_context_block(&home, &repo, true, "AGENTS.md", &["docs".into()], "neo");
     assert!(trusted.contains("SUPER_SECRET_REPO_RULE"));
     assert!(trusted.contains("neo mcp tools <server>"));
 
@@ -1462,6 +1462,76 @@ fn cross_provider_transcript_conversion_and_skill_slash_commands() {
     assert!(!prompt.contains("description:"));
 }
 
+#[test]
+fn skills_are_explicit_only_and_instruction_files_are_reported() {
+    use neo::session::{active_instruction_files, discover_skills, load_skill_prompt};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join("skills/review")).unwrap();
+    fs::write(
+        home.join("skills/review/SKILL.md"),
+        "---\ndescription: USER_SKILL_DESC\n---\nUSER_SKILL_BODY\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".neo/skills/deploy")).unwrap();
+    fs::write(
+        repo.join(".neo/skills/deploy/SKILL.md"),
+        "---\ndescription: PROJECT_SKILL_DESC\n---\nPROJECT_SKILL_BODY\n",
+    )
+    .unwrap();
+
+    // No instruction files yet: nothing is reported as active.
+    assert!(active_instruction_files(&home, &repo, true, "AGENTS.md").is_empty());
+
+    fs::write(home.join("AGENTS.md"), "USER_RULE").unwrap();
+    fs::write(repo.join("AGENTS.md"), "PROJECT_RULE").unwrap();
+
+    // Skills never reach <context>, trusted or not; instruction files still do.
+    for trusted in [false, true] {
+        let ctx = build_context_block(&home, &repo, trusted, "AGENTS.md", &[], "neo");
+        assert!(ctx.contains("USER_RULE"));
+        assert_eq!(ctx.contains("PROJECT_RULE"), trusted);
+        for needle in [
+            "<skills>",
+            "SKILL.md",
+            "skills/review",
+            "skills/deploy",
+            "USER_SKILL_DESC",
+            "PROJECT_SKILL_DESC",
+            "USER_SKILL_BODY",
+            "PROJECT_SKILL_BODY",
+        ] {
+            assert!(!ctx.contains(needle), "context leaked `{needle}`: {ctx}");
+        }
+    }
+
+    // Explicit invocation still works: discovery and /<skill> prompt expansion.
+    let skills = discover_skills(&home, &repo, true);
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"review") && names.contains(&"deploy"));
+    let deploy = skills.iter().find(|s| s.name == "deploy").unwrap();
+    let prompt = load_skill_prompt(deploy, "to staging").unwrap();
+    assert!(prompt.contains("PROJECT_SKILL_BODY"));
+    assert!(prompt.contains("to staging"));
+
+    // /context reports exactly the files that were injected.
+    let paths = |trusted, file: &str| -> Vec<std::path::PathBuf> {
+        active_instruction_files(&home, &repo, trusted, file)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    };
+    assert_eq!(paths(false, "AGENTS.md"), vec![home.join("AGENTS.md")]);
+    assert_eq!(
+        paths(true, "AGENTS.md"),
+        vec![home.join("AGENTS.md"), repo.join("AGENTS.md")]
+    );
+    assert_eq!(paths(true, ""), vec![home.join("AGENTS.md")]);
+}
+
 #[tokio::test]
 async fn custom_system_prompt_resolution_append_and_live_agent_delivery() {
     use neo::session::{render_system_prompt, resolve_base_system_prompt};
@@ -2014,7 +2084,7 @@ async fn headless_json_streams_ndjson_events_usage_cost_and_ephemeral_trust() {
 
 #[test]
 fn canonical_agents_file_default_configurable_and_symlink_safe() {
-    use neo::session::{build_context_block_with_skills, resolve_agents_file};
+    use neo::session::resolve_agents_file;
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
@@ -2025,24 +2095,21 @@ fn canonical_agents_file_default_configurable_and_symlink_safe() {
     // CLAUDE.md alone is NOT loaded by default; AGENTS.md is canonical.
     fs::write(repo.join("CLAUDE.md"), "LEGACY_CLAUDE_RULE").unwrap();
     assert!(resolve_agents_file(&repo, "AGENTS.md").is_none());
-    let ctx_no_agents =
-        build_context_block_with_skills(&home, &repo, true, "AGENTS.md", &[], &[], "neo");
+    let ctx_no_agents = build_context_block(&home, &repo, true, "AGENTS.md", &[], "neo");
     assert!(!ctx_no_agents.contains("LEGACY_CLAUDE_RULE"));
 
     // Default AGENTS.md in workdir root loads when present and trusted.
     fs::write(repo.join("AGENTS.md"), "CANONICAL_AGENTS_RULE").unwrap();
-    let ctx_default =
-        build_context_block_with_skills(&home, &repo, true, "AGENTS.md", &[], &[], "neo");
+    let ctx_default = build_context_block(&home, &repo, true, "AGENTS.md", &[], "neo");
     assert!(ctx_default.contains("CANONICAL_AGENTS_RULE"));
 
     // Custom relative agents_file loads cleanly; empty string disables loading.
     fs::write(repo.join("docs/TEAM_AGENTS.md"), "CUSTOM_TEAM_RULE").unwrap();
-    let ctx_custom =
-        build_context_block_with_skills(&home, &repo, true, "docs/TEAM_AGENTS.md", &[], &[], "neo");
+    let ctx_custom = build_context_block(&home, &repo, true, "docs/TEAM_AGENTS.md", &[], "neo");
     assert!(ctx_custom.contains("CUSTOM_TEAM_RULE"));
     assert!(!ctx_custom.contains("CANONICAL_AGENTS_RULE"));
 
-    let ctx_disabled = build_context_block_with_skills(&home, &repo, true, "", &[], &[], "neo");
+    let ctx_disabled = build_context_block(&home, &repo, true, "", &[], "neo");
     assert!(!ctx_disabled.contains("CANONICAL_AGENTS_RULE"));
 
     // Parent traversal and symlink escaping workdir are rejected.

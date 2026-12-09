@@ -11,16 +11,16 @@ use crate::auth::{AuthStore, CredentialKind, USAGE_URL, now_unix};
 use crate::bash::{BashOptions, run_bash};
 use crate::plugins::{
     active_plugins, effective_mcp_servers, effective_plugin_prompts, effective_pre_bash_hook,
-    effective_skills, effective_tools,
+    effective_tools,
 };
 use crate::providers::{
     ApiError, ModelResponse, ProviderKind, SendRequest, StreamDelta, convert_transcript,
     default_context_window, model_cost_usd,
 };
 use crate::session::{
-    Config, PendingImage, SessionMeta, append_journal, build_context_block_with_skills,
-    default_neo_bin, ensure_session_layout, record_trace, render_system_prompt,
-    resolve_base_system_prompt, sha256_hex, take_pending_images, trace_dir, write_atomic,
+    Config, PendingImage, SessionMeta, append_journal, build_context_block, default_neo_bin,
+    ensure_session_layout, record_trace, render_system_prompt, resolve_base_system_prompt,
+    sha256_hex, take_pending_images, trace_dir, write_atomic,
 };
 use crate::{DEFAULT_PROMPT, NeoError, Result};
 
@@ -478,16 +478,14 @@ impl Agent {
 
         let full_text = if !self.context_injected {
             self.context_injected = true;
-            let skills = effective_skills(&self.home, &self.cfg.workdir, trusted_dir, &self.cfg);
             let mcp_map =
                 effective_mcp_servers(&self.home, &self.cfg.workdir, trusted_dir, &self.cfg);
             let mcp_names: Vec<String> = mcp_map.keys().cloned().collect();
-            let ctx = build_context_block_with_skills(
+            let ctx = build_context_block(
                 &self.home,
                 &self.cfg.workdir,
                 trusted_dir,
                 &self.cfg.agents_file,
-                &skills,
                 &mcp_names,
                 &self.neo_bin,
             );

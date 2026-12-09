@@ -5,7 +5,7 @@ Neo is a single Rust binary crate (`neo`, `#![forbid(unsafe_code)]`) built aroun
 ## Module Map
 
 - `src/main.rs`: CLI argument parsing and subcommand dispatch (`neo`, `-p`, `-c`, `login`, `logout`, `model`, `tools`, `plugins`, `prompt`, `sessions`, `doctor`, `view`, `mcp`, `acp`, `stats`, `version`).
-- `src/session.rs`: Session layout (`~/.neo/sessions/<id>/`), strict config loading (`~/.neo/config.json`, `<session>/config.json`), prompt resolution and rendering, folder trust (`~/.neo/trusted.json`), `AGENTS.md` and skills context injection, `--worktree` git isolation, out-of-band API traces (`~/.neo/traces/<id>/`), and image queue (`pending_images.json`).
+- `src/session.rs`: Session layout (`~/.neo/sessions/<id>/`), strict config loading (`~/.neo/config.json`, `<session>/config.json`), prompt resolution and rendering, folder trust (`~/.neo/trusted.json`), `AGENTS.md` context injection, explicit-only skill discovery, `--worktree` git isolation, out-of-band API traces (`~/.neo/traces/<id>/`), and image queue (`pending_images.json`).
 - `src/plugins.rs`: Out-of-process plugin discovery (`~/.neo/plugins/` and trusted `<workdir>/.neo/plugins/`), manifest parsing (`plugin.json`), strict directory-containment path checks, enable/disable filtering (`disabled_plugins`), capability merging (skills, lazy MCP servers, prompt snippets, `pre_bash` hook, opt-in tools), and `neo plugins init` scaffolding.
 - `src/auth.rs`: Official OpenAI Sign in with ChatGPT PKCE loopback OAuth (`dynamic_agent_client`, `chatgpt.tokens.use.direct`, `127.0.0.1:1455/auth/callback`), deadlock-free async token refresh with file locking, and mode-`0600` API key storage (`~/.neo/auth.json`).
 - `src/bash.rs`: Non-login `bash -c` execution with process-group isolation (`killpg` on timeout or cancel), output spooling (`log/outputs/`) with middle truncation, default secret environment variable scrubbing, optional OS write sandbox (`sandbox-exec` on macOS, `bwrap` on Linux), and bounded 15-second `pre_bash` hook execution.
@@ -23,7 +23,7 @@ On session start (and whenever `/prompt`, `/plugins`, or `/tools` changes live):
 2. Enabled plugins are discovered from `~/.neo/plugins/` and, only if the workspace is trusted, `<workdir>/.neo/plugins/`. Plugins listed in `disabled_plugins` or with invalid manifests are excluded.
 3. Effective tools merge `cfg.tools` (`bash` always first) with optional tools requested by enabled plugins, bounded by `max_subagent_depth`.
 4. `system_prompt_append` and enabled plugin prompt snippets are appended, and `{tools_line}`, `{transcript_path}`, `{neo_bin}` are expanded.
-5. On the first user turn, `<context>` injects environment metadata, user `~/.neo/AGENTS.md`, the trusted workspace instructions file (`agents_file`, default `AGENTS.md` in workdir root), effective skills (plugin, user, trusted project), and effective MCP server names.
+5. On the first user turn, `<context>` injects environment metadata, user `~/.neo/AGENTS.md`, the trusted workspace instructions file (`agents_file`, default `AGENTS.md` in workdir root), and effective MCP server names. Skills are explicit-only: they run solely via `/<skill> [args]` (listed by `/skills`) and are never auto-injected into `<context>`. `/context` reports which instruction files are active.
 
 ## Disk Layout
 
