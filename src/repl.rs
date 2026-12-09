@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,9 @@ use crate::plugins::{
     OPTIONAL_TOOLS, active_plugins, discover_plugins, effective_skills, is_optional_tool,
 };
 use crate::providers::{KNOWN_MODELS, default_context_window, fetch_remote_models};
-use crate::session::{Config, collect_session_metas, load_skill_prompt, new_session_dir};
+use crate::session::{
+    Config, active_instruction_files, collect_session_metas, load_skill_prompt, new_session_dir,
+};
 use crate::{NeoError, Result, VERSION};
 
 const BUILTIN_SLASH_COMMANDS: &[&str] = &[
@@ -1453,7 +1455,10 @@ async fn handle_slash(
                 ("/sandbox [--save]", "toggle OS write sandbox"),
                 ("/verbose", "toggle bash command and output previews"),
                 ("/sessions", "list recent sessions in this directory"),
-                ("/context", "show transcript.json path and context size"),
+                (
+                    "/context",
+                    "show transcript.json path, context size, and instruction files",
+                ),
                 ("/stats", "show full session meter"),
                 ("/login", "sign in with ChatGPT"),
                 ("/new", "start a fresh session"),
@@ -1555,15 +1560,22 @@ async fn handle_slash(
             app.push_note("·", C_MUTED, agent.status_line());
         }
         "/context" => {
+            let files = active_instruction_files(
+                &agent.home,
+                &agent.cfg.workdir,
+                trusted,
+                &agent.cfg.agents_file,
+            );
             app.push_note(
                 "·",
                 C_MUTED,
                 format!(
-                    "{} ({} items · {} tokens · {} edits)",
+                    "{} ({} items · {} tokens · {} edits) · instructions: {}",
                     agent.transcript_path().display(),
                     agent.items.len(),
                     agent.meta.last_context_tokens,
-                    agent.meta.transcript_edits
+                    agent.meta.transcript_edits,
+                    instruction_files_label(&files)
                 ),
             );
         }
@@ -2451,6 +2463,15 @@ fn shorten_home(path: &Path) -> String {
     full
 }
 
+/// `/context` label for the instruction files active in this session, or `none`.
+fn instruction_files_label(files: &[(PathBuf, String)]) -> String {
+    if files.is_empty() {
+        return "none".to_string();
+    }
+    let names: Vec<String> = files.iter().map(|(p, _)| shorten_home(p)).collect();
+    names.join(", ")
+}
+
 fn git_branch(dir: &Path) -> Option<String> {
     Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -2487,6 +2508,19 @@ fn auth_status_label(agent: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instruction_files_label_lists_paths_or_none() {
+        assert_eq!(instruction_files_label(&[]), "none");
+        let files = vec![
+            (PathBuf::from("/x/neo-home/AGENTS.md"), String::new()),
+            (PathBuf::from("/x/repo/AGENTS.md"), String::new()),
+        ];
+        assert_eq!(
+            instruction_files_label(&files),
+            "/x/neo-home/AGENTS.md, /x/repo/AGENTS.md"
+        );
+    }
 
     #[test]
     fn spinner_color_breathes_through_palette_and_wraps() {
