@@ -121,6 +121,7 @@ jobs:
           gh release create "${{ github.ref_name }}" \
             dist/neo-*.tar.gz \
             dist/checksums.txt \
+            --repo "${{ github.repository }}" \
             --title "Neo ${{ github.ref_name }}" \
             --latest \
             --generate-notes
