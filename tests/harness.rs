@@ -1761,3 +1761,253 @@ fn cli_prompt_plugins_tools_doctor_and_sessions_smoke() {
     let out = run(&["sessions"]);
     assert!(out.status.success());
 }
+
+#[tokio::test]
+async fn headless_json_streams_ndjson_events_usage_cost_and_ephemeral_trust() {
+    let bin = env!("CARGO_BIN_EXE_neo");
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("neo-home");
+    let repo = tmp.path().join("ephemeral-runner-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("AGENTS.md"),
+        "Repo rule: REPO_RULE_SENTINEL_42 must be followed.\n",
+    )
+    .unwrap();
+
+    // 1. --json without -p fails loudly.
+    let bad = std::process::Command::new(bin)
+        .args(["--json"])
+        .env("NEO_HOME", &home)
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--json requires -p/--prompt"));
+
+    // 2. Full 2-turn mock SSE run with --json --trust: tool call + final reply + usage + cost.
+    let turn1_sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "type": "response.function_call_arguments.delta",
+            "delta": "{\"command\":\"echo hello\""
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "bash",
+                    "arguments": "{\"command\":\"echo hello\",\"description\":\"Print hello\"}"
+                }],
+                "usage": {
+                    "input_tokens": 1000,
+                    "input_tokens_details": { "cached_tokens": 200 },
+                    "output_tokens": 100
+                }
+            }
+        })
+    );
+    let turn2_sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "type": "response.output_text.delta",
+            "delta": "All done."
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "All done." }]
+                }],
+                "usage": {
+                    "input_tokens": 1500,
+                    "input_tokens_details": { "cached_tokens": 1000 },
+                    "output_tokens": 200
+                }
+            }
+        })
+    );
+    // 3rd response for the untrusted stdin run.
+    let turn3_sse = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Untrusted ok." }]
+                }],
+                "usage": { "input_tokens": 500, "output_tokens": 50 }
+            }
+        })
+    );
+
+    let (base_url, reqs) = spawn_mock_server(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: turn1_sse,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: turn2_sse,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: turn3_sse,
+        },
+    ])
+    .await;
+
+    let bin_owned = bin.to_string();
+    let home_owned = home.clone();
+    let repo_owned = repo.clone();
+    let base_owned = base_url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&bin_owned)
+            .args([
+                "-p",
+                "run echo",
+                "--json",
+                "--trust",
+                "--auth",
+                "none",
+                "--provider",
+                "openai-responses",
+                "--model",
+                "gpt-6-astra",
+                "--api-base",
+                &base_owned,
+            ])
+            .env("NEO_HOME", &home_owned)
+            .current_dir(&repo_owned)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "expected clean stderr in --json mode, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("each line must be valid JSON"))
+        .collect();
+
+    assert_eq!(events[0]["type"], "init");
+    assert_eq!(events[0]["trusted"], true);
+    assert_eq!(events[0]["model"], "gpt-6-astra");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "turn_start" && e["turn"] == 1)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool_start" && e["command"] == "echo hello")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool_end" && e["exit_code"] == 0)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "text_delta" && e["delta"] == "All done.")
+    );
+
+    let result = events.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["reply"], "All done.");
+    assert_eq!(result["turns"], 2);
+    assert_eq!(result["bash_calls"], 1);
+    assert_eq!(result["usage"]["input_tokens"], 2500);
+    assert_eq!(result["usage"]["cached_tokens"], 1200);
+    assert_eq!(result["usage"]["output_tokens"], 300);
+    assert_eq!(result["usage"]["total_tokens"], 2800);
+    assert_eq!(result["cost_known"], true);
+    assert!(result["cost_usd"].as_f64().unwrap() > 0.0);
+
+    // Ephemeral --trust must NOT pollute ~/.neo/trusted.json.
+    assert!(!home.join("trusted.json").exists());
+
+    // 3. Without --trust (and reading prompt via stdin `-p -`), repo AGENTS.md is skipped safely.
+    let bin_owned = bin.to_string();
+    let home_owned = home.clone();
+    let repo_owned = repo.clone();
+    let base_owned = base_url.clone();
+    let out2 = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&bin_owned)
+            .args([
+                "-p",
+                "-",
+                "--json",
+                "--auth",
+                "none",
+                "--provider",
+                "openai-responses",
+                "--model",
+                "gpt-6-astra",
+                "--api-base",
+                &base_owned,
+            ])
+            .env("NEO_HOME", &home_owned)
+            .current_dir(&repo_owned)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"stdin prompt check")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out2.status.success());
+    let events2: Vec<Value> = String::from_utf8(out2.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(events2[0]["trusted"], false);
+    assert_eq!(events2.last().unwrap()["reply"], "Untrusted ok.");
+
+    // Verify captured API bodies: run 1 included AGENTS.md, run 2 did not.
+    let captured = reqs.lock().unwrap();
+    assert!(captured.len() >= 3);
+    let req1_str = serde_json::to_string(&captured[0].body).unwrap();
+    assert!(req1_str.contains("REPO_RULE_SENTINEL_42"));
+    let req3_str = serde_json::to_string(&captured[2].body).unwrap();
+    assert!(req3_str.contains("stdin prompt check"));
+    assert!(!req3_str.contains("REPO_RULE_SENTINEL_42"));
+}

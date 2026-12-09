@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use serde_json::json;
 use tokio::sync::watch;
 
 use neo::agent::{Agent, AgentEvent};
@@ -30,9 +32,17 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Run headless with a single prompt and print the final reply to stdout
+    /// Run headless with a single prompt (pass `-` to read from stdin) and print the final reply
     #[arg(short = 'p', long = "prompt")]
     prompt: Option<String>,
+
+    /// Stream NDJSON events and final usage/cost to stdout (requires -p)
+    #[arg(long)]
+    json: bool,
+
+    /// Trust the working directory for this run (loads repo AGENTS.md, skills, and plugins without writing trusted.json)
+    #[arg(long)]
+    trust: bool,
 
     /// Continue the most recent session in this directory
     #[arg(short = 'c', long = "continue")]
@@ -358,6 +368,10 @@ async fn run() -> Result<()> {
         };
     }
 
+    if cli.json && cli.prompt.is_none() {
+        return Err(NeoError::Message("--json requires -p/--prompt".into()));
+    }
+
     let cwd = std::env::current_dir()?;
     let (session_dir, mut cfg) = if let Some(dir) = cli.session {
         let scfg_path = dir.join("config.json");
@@ -386,7 +400,9 @@ async fn run() -> Result<()> {
         let mut cfg = Config::load_global(&home)?;
         cfg.workdir = if cli.worktree {
             let wt = create_worktree(&home, &cwd)?;
-            eprintln!("[neo] worktree: {}", wt.display());
+            if !cli.json {
+                eprintln!("[neo] worktree: {}", wt.display());
+            }
             wt
         } else {
             cwd.clone()
@@ -465,78 +481,277 @@ async fn run() -> Result<()> {
     cfg.allow_env.extend(cli.allow_env);
 
     let workdir = cfg.workdir.clone();
-    let trusted = resolve_trust(&home, &workdir, cli.prompt.is_none())?;
+    let trusted = if cli.trust {
+        true
+    } else {
+        resolve_trust(&home, &workdir, cli.prompt.is_none())?
+    };
     let mut agent = Agent::open(home, session_dir, cfg)?;
     agent.set_trusted(trusted);
     agent.save_config()?;
 
-    if let Some(prompt) = cli.prompt {
+    if let Some(raw_prompt) = cli.prompt {
+        let prompt = if raw_prompt == "-" {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf
+        } else {
+            raw_prompt
+        };
         let (tx, mut rx) = watch::channel(false);
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             let _ = tx.send(true);
         });
-        let mut on_event = |ev: AgentEvent| match ev {
-            AgentEvent::ModelCallStart { .. }
-            | AgentEvent::TextDelta(_)
-            | AgentEvent::ReasoningDelta(_)
-            | AgentEvent::ToolArgsDelta(_) => {}
-            AgentEvent::ToolStart { description, .. } => {
-                eprintln!("● bash · {description}");
-            }
-            AgentEvent::ToolEnd {
-                exit_code,
-                killed,
-                duration_s,
-                ..
-            } => {
-                if killed {
-                    eprintln!("  ✗ killed after timeout ({duration_s:.1}s)");
-                } else if exit_code != 0 {
-                    eprintln!("  ✗ exit {exit_code} ({duration_s:.1}s)");
-                } else {
-                    eprintln!("  ✓ {duration_s:.1}s");
+
+        if cli.json {
+            let started = Instant::now();
+            write_ndjson_line(&json!({
+                "type": "init",
+                "version": VERSION,
+                "session_id": agent.meta.session_id,
+                "model": agent.cfg.model,
+                "provider": agent.cfg.provider,
+                "workdir": agent.cfg.workdir,
+                "trusted": trusted,
+                "tools": agent.effective_tools_for_session(),
+            }))?;
+
+            let mut on_event = |ev: AgentEvent| {
+                let payload = agent_event_to_json(ev);
+                let _ = write_ndjson_line(&payload);
+            };
+            let outcome = agent
+                .submit(&prompt, trusted, &[], &mut on_event, &mut rx)
+                .await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let m = &agent.meta;
+            let total_tokens = m.input_tokens.saturating_add(m.output_tokens);
+
+            match outcome {
+                Ok(res) => {
+                    let is_error = res.status != "done";
+                    let err_msg = if is_error {
+                        Some(format!("ended with status: {}", res.status))
+                    } else {
+                        None
+                    };
+                    write_ndjson_line(&json!({
+                        "type": "result",
+                        "status": res.status,
+                        "is_error": is_error,
+                        "reply": res.reply,
+                        "error": err_msg,
+                        "model": m.model,
+                        "provider": m.provider,
+                        "session_id": m.session_id,
+                        "turns": m.turn,
+                        "model_calls": m.model_calls,
+                        "bash_calls": m.bash_calls,
+                        "duration_ms": duration_ms,
+                        "usage": {
+                            "input_tokens": m.input_tokens,
+                            "cached_tokens": m.cached_tokens,
+                            "cache_write_tokens": m.cache_write_tokens,
+                            "output_tokens": m.output_tokens,
+                            "reasoning_tokens": m.reasoning_tokens,
+                            "total_tokens": total_tokens,
+                        },
+                        "cost_usd": m.cost_usd,
+                        "cost_known": m.cost_known,
+                    }))?;
+                    if let Some(msg) = err_msg {
+                        return Err(NeoError::Message(msg));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let status = if matches!(err, NeoError::Cancelled) {
+                        "cancelled"
+                    } else {
+                        "error"
+                    };
+                    let _ = write_ndjson_line(&json!({
+                        "type": "result",
+                        "status": status,
+                        "is_error": true,
+                        "reply": "",
+                        "error": err.to_string(),
+                        "model": m.model,
+                        "provider": m.provider,
+                        "session_id": m.session_id,
+                        "turns": m.turn,
+                        "model_calls": m.model_calls,
+                        "bash_calls": m.bash_calls,
+                        "duration_ms": duration_ms,
+                        "usage": {
+                            "input_tokens": m.input_tokens,
+                            "cached_tokens": m.cached_tokens,
+                            "cache_write_tokens": m.cache_write_tokens,
+                            "output_tokens": m.output_tokens,
+                            "reasoning_tokens": m.reasoning_tokens,
+                            "total_tokens": total_tokens,
+                        },
+                        "cost_usd": m.cost_usd,
+                        "cost_known": m.cost_known,
+                    }));
+                    Err(err)
                 }
             }
-            AgentEvent::SubagentStart { id, description } => {
-                eprintln!("◆ subagent [{id}] · {description}");
+        } else {
+            let mut on_event = |ev: AgentEvent| match ev {
+                AgentEvent::ModelCallStart { .. }
+                | AgentEvent::TextDelta(_)
+                | AgentEvent::ReasoningDelta(_)
+                | AgentEvent::ToolArgsDelta(_) => {}
+                AgentEvent::ToolStart { description, .. } => {
+                    eprintln!("● bash · {description}");
+                }
+                AgentEvent::ToolEnd {
+                    exit_code,
+                    killed,
+                    duration_s,
+                    ..
+                } => {
+                    if killed {
+                        eprintln!("  ✗ killed after timeout ({duration_s:.1}s)");
+                    } else if exit_code != 0 {
+                        eprintln!("  ✗ exit {exit_code} ({duration_s:.1}s)");
+                    } else {
+                        eprintln!("  ✓ {duration_s:.1}s");
+                    }
+                }
+                AgentEvent::SubagentStart { id, description } => {
+                    eprintln!("◆ subagent [{id}] · {description}");
+                }
+                AgentEvent::SubagentEnd {
+                    id,
+                    turns,
+                    bash_calls,
+                    duration_s,
+                    ok,
+                    ..
+                } => {
+                    let mark = if ok { "✓" } else { "✗" };
+                    eprintln!(
+                        "  {mark} subagent [{id}] · {turns} turns · {bash_calls} bash · {duration_s:.1}s"
+                    );
+                }
+                AgentEvent::TranscriptEdited { before, after } => {
+                    eprintln!("↺ transcript.json edited ({before} -> {after} items)");
+                }
+                AgentEvent::StatusLine(line) => {
+                    eprintln!("{line}");
+                }
+                AgentEvent::Notice(msg) => {
+                    eprintln!("! {msg}");
+                }
+            };
+            let res = agent
+                .submit(&prompt, trusted, &[], &mut on_event, &mut rx)
+                .await?;
+            println!("{}", res.reply);
+            if res.status != "done" {
+                return Err(NeoError::Message(format!(
+                    "ended with status: {}",
+                    res.status
+                )));
             }
-            AgentEvent::SubagentEnd {
-                id,
-                turns,
-                bash_calls,
-                duration_s,
-                ok,
-                ..
-            } => {
-                let mark = if ok { "✓" } else { "✗" };
-                eprintln!(
-                    "  {mark} subagent [{id}] · {turns} turns · {bash_calls} bash · {duration_s:.1}s"
-                );
-            }
-            AgentEvent::TranscriptEdited { before, after } => {
-                eprintln!("↺ transcript.json edited ({before} -> {after} items)");
-            }
-            AgentEvent::StatusLine(line) => {
-                eprintln!("{line}");
-            }
-            AgentEvent::Notice(msg) => {
-                eprintln!("! {msg}");
-            }
-        };
-        let res = agent
-            .submit(&prompt, trusted, &[], &mut on_event, &mut rx)
-            .await?;
-        println!("{}", res.reply);
-        if res.status != "done" {
-            return Err(NeoError::Message(format!(
-                "ended with status: {}",
-                res.status
-            )));
+            Ok(())
         }
-        Ok(())
     } else {
         neo::repl::run_interactive(agent, trusted).await
+    }
+}
+
+fn write_ndjson_line(value: &serde_json::Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn agent_event_to_json(ev: AgentEvent) -> serde_json::Value {
+    match ev {
+        AgentEvent::ModelCallStart { turn } => json!({
+            "type": "turn_start",
+            "turn": turn,
+        }),
+        AgentEvent::TextDelta(delta) => json!({
+            "type": "text_delta",
+            "delta": delta,
+        }),
+        AgentEvent::ReasoningDelta(delta) => json!({
+            "type": "reasoning_delta",
+            "delta": delta,
+        }),
+        AgentEvent::ToolArgsDelta(bytes) => json!({
+            "type": "tool_args_delta",
+            "bytes": bytes,
+        }),
+        AgentEvent::ToolStart {
+            name,
+            description,
+            command,
+        } => json!({
+            "type": "tool_start",
+            "name": name,
+            "description": description,
+            "command": command,
+        }),
+        AgentEvent::ToolEnd {
+            name,
+            exit_code,
+            killed,
+            duration_s,
+            output_file,
+            preview,
+        } => json!({
+            "type": "tool_end",
+            "name": name,
+            "exit_code": exit_code,
+            "killed": killed,
+            "duration_s": duration_s,
+            "output_file": output_file,
+            "preview": preview,
+        }),
+        AgentEvent::SubagentStart { id, description } => json!({
+            "type": "subagent_start",
+            "id": id,
+            "description": description,
+        }),
+        AgentEvent::SubagentEnd {
+            id,
+            description,
+            turns,
+            bash_calls,
+            duration_s,
+            cost_usd,
+            ok,
+        } => json!({
+            "type": "subagent_end",
+            "id": id,
+            "description": description,
+            "turns": turns,
+            "bash_calls": bash_calls,
+            "duration_s": duration_s,
+            "cost_usd": cost_usd,
+            "ok": ok,
+        }),
+        AgentEvent::TranscriptEdited { before, after } => json!({
+            "type": "transcript_edited",
+            "before": before,
+            "after": after,
+        }),
+        AgentEvent::StatusLine(line) => json!({
+            "type": "status_line",
+            "line": line,
+        }),
+        AgentEvent::Notice(message) => json!({
+            "type": "notice",
+            "message": message,
+        }),
     }
 }
 
