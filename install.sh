@@ -118,7 +118,9 @@ main() {
   mkdir -p "${BIN_DIR}"
   install -m 0755 "${tmp_dir}/neo" "${BIN_DIR}/neo"
 
-  printf 'Installed neo to %s/neo\n' "${BIN_DIR}"
+  local installed_ver
+  installed_ver="$("${BIN_DIR}/neo" version 2>/dev/null || printf 'neo %s' "$VERSION")"
+  printf 'Installed %s to %s/neo\n' "${installed_ver}" "${BIN_DIR}"
   case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *)

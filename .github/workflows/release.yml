@@ -122,4 +122,5 @@ jobs:
             dist/neo-*.tar.gz \
             dist/checksums.txt \
             --title "Neo ${{ github.ref_name }}" \
+            --latest \
             --generate-notes
