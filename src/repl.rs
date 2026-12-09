@@ -50,8 +50,6 @@ const BUILTIN_SLASH_COMMANDS: &[&str] = &[
     "/exit",
 ];
 
-const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 // Restrained foreground-only palette (zero opaque fills so transparent terminals stay glass-clean).
 const C_MUTED: Color = Color::Indexed(245);
 const C_FAINT: Color = Color::Indexed(240);
@@ -60,6 +58,14 @@ const C_CODE: Color = Color::Indexed(152); // cool mist
 const C_SAGE: Color = Color::Indexed(114); // soft sage green
 const C_AMBER: Color = Color::Indexed(221); // warm amber
 const C_CORAL: Color = Color::Indexed(203); // soft coral
+
+const SPINNER_GLYPH: &str = "λ";
+const SPINNER_COLORS: &[Color] = &[C_FAINT, C_MUTED, C_ACCENT, C_CODE, C_ACCENT, C_MUTED];
+
+/// Colour of the pulsing spinner glyph: one palette step every 2 ticks.
+fn spinner_color(tick: usize) -> Color {
+    SPINNER_COLORS[(tick / 2) % SPINNER_COLORS.len()]
+}
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
@@ -1040,12 +1046,14 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if let Some(run) = app.running.as_ref() {
-        let frame_ch = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
         let elapsed = fmt_duration(run.started.elapsed().as_secs_f64());
         lines.push(Line::default());
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(frame_ch, Style::default().fg(C_ACCENT)),
+            Span::styled(
+                SPINNER_GLYPH,
+                Style::default().fg(spinner_color(app.spinner_tick)),
+            ),
             Span::raw(" "),
             Span::styled(run.label.clone(), Style::default().fg(C_MUTED)),
             Span::raw("  "),
@@ -2479,6 +2487,31 @@ fn auth_status_label(agent: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spinner_color_breathes_through_palette_and_wraps() {
+        let n = SPINNER_COLORS.len();
+        assert_eq!(SPINNER_GLYPH, "λ");
+        for tick in 0..n * 4 {
+            // Each palette step is held for two ticks, then the cycle repeats.
+            assert_eq!(spinner_color(tick), SPINNER_COLORS[(tick / 2) % n]);
+            assert_eq!(spinner_color(tick), spinner_color(tick + n * 2));
+        }
+        assert_eq!(spinner_color(0), C_FAINT);
+        assert_eq!(spinner_color(1), C_FAINT);
+        assert_eq!(spinner_color(6), C_CODE);
+        assert_eq!(spinner_color(n * 2 - 1), C_MUTED);
+        assert_eq!(spinner_color(n * 2), C_FAINT);
+        // Smooth: every step (including the wrap) moves to a different colour,
+        // and the brightest step is flanked by the accent on both sides.
+        for i in 0..n {
+            assert_ne!(SPINNER_COLORS[i], SPINNER_COLORS[(i + 1) % n]);
+        }
+        assert_eq!(spinner_color(4), spinner_color(8));
+        // Extreme ticks index safely.
+        assert!(SPINNER_COLORS.contains(&spinner_color(usize::MAX)));
+        assert!(SPINNER_COLORS.contains(&spinner_color(usize::MAX - 1)));
+    }
 
     #[test]
     fn markdown_lines_render_headings_inline_lists_and_code() {
