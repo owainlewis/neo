@@ -33,14 +33,20 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Unit and integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Installer script checks
+        run: |
+          bash -n install.sh
+          bash -n scripts/test-install.sh
+          ./scripts/test-install.sh
 
       - name: Release build and budgets
         run: |
-          cargo build --release
+          cargo build --release --locked
           bytes=$(wc -c < target/release/neo | tr -d '[:space:]')
           max=$((10 * 1024 * 1024))
           echo "stripped_binary_bytes=$bytes budget=$max"

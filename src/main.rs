@@ -8,18 +8,23 @@ use tokio::sync::watch;
 
 use neo::agent::{Agent, AgentEvent};
 use neo::auth::{AuthStore, neo_home};
+use neo::plugins::{
+    OPTIONAL_TOOLS, active_plugins, discover_plugins, effective_mcp_servers,
+    effective_plugin_prompts, effective_tools, is_optional_tool, scaffold_plugin,
+};
 use neo::providers::{KNOWN_MODELS, fetch_remote_models};
 use neo::session::{
-    Config, collect_session_metas, create_worktree, find_latest_session, is_trusted_dir,
-    new_session_dir, queue_image_view, trust_dir,
+    Config, collect_session_metas, create_worktree, default_neo_bin, find_latest_session,
+    is_trusted_dir, new_session_dir, queue_image_view, render_system_prompt,
+    resolve_base_system_prompt, trust_dir, write_atomic,
 };
-use neo::{NeoError, Result, VERSION};
+use neo::{DEFAULT_PROMPT, NeoError, Result, VERSION};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "neo",
     version = VERSION,
-    about = "Ultra-minimalist coding agent harness"
+    about = "Minimal, fast coding agent in Rust with customizable prompts, tools, and plugins"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,6 +69,26 @@ struct Cli {
     /// Comma-separated list of enabled tools (default: bash; optional: subagent)
     #[arg(long, value_delimiter = ',')]
     tools: Option<Vec<String>>,
+
+    /// Replace the default system prompt with inline text
+    #[arg(long = "system-prompt")]
+    system_prompt: Option<String>,
+
+    /// Replace the default system prompt with a Markdown/text file
+    #[arg(long = "system-prompt-file")]
+    system_prompt_file: Option<PathBuf>,
+
+    /// Append instructions to the active system prompt
+    #[arg(long = "append-system-prompt")]
+    append_system_prompt: Option<String>,
+
+    /// Enable a plugin for this run (overrides disabled_plugins)
+    #[arg(long = "enable-plugin")]
+    enable_plugin: Vec<String>,
+
+    /// Disable a plugin for this run
+    #[arg(long = "disable-plugin")]
+    disable_plugin: Vec<String>,
 
     /// Run inside a fresh git worktree
     #[arg(long)]
@@ -118,11 +143,33 @@ enum Commands {
     },
     /// View or configure enabled default tools (bash default; subagent opt-in)
     Tools {
-        /// Action: enable | disable (omit to show current tools)
+        /// Action: list | enable | disable (omit to list current tools)
         action: Option<String>,
         /// Tool name (e.g. subagent)
         name: Option<String>,
     },
+    /// Manage modular Neo plugins (skills, lazy MCP servers, prompt snippets, hooks)
+    #[command(alias = "plugin")]
+    Plugins {
+        #[command(subcommand)]
+        action: Option<PluginCmd>,
+    },
+    /// Inspect, initialize, or reset the customizable system prompt
+    Prompt {
+        /// Action: show | path | init | reset (defaults to show)
+        action: Option<String>,
+    },
+    /// List recent Neo sessions
+    Sessions {
+        /// Number of recent sessions to show
+        #[arg(short = 'n', long, default_value_t = 15)]
+        limit: usize,
+        /// Show sessions across all directories (default: current directory only)
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
+    /// Check Neo environment, config, auth, tools, plugins, and sandbox health
+    Doctor,
     /// Attach an image to the active Neo session for the next turn
     View {
         /// Path to a PNG, JPEG, GIF, or WebP image
@@ -155,6 +202,20 @@ enum Commands {
     },
     /// Print version
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCmd {
+    /// List discovered user and trusted project plugins
+    List,
+    /// Enable a plugin in ~/.neo/config.json
+    Enable { name: String },
+    /// Disable a plugin in ~/.neo/config.json
+    Disable { name: String },
+    /// Show details for a discovered plugin
+    Info { name: String },
+    /// Scaffold a new plugin in ~/.neo/plugins/<name>/
+    Init { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -213,6 +274,25 @@ async fn run() -> Result<()> {
             Commands::Tools { action, name } => {
                 handle_tools_cmd(&home, action.as_deref(), name.as_deref())
             }
+            Commands::Plugins { action } => {
+                let cwd = std::env::current_dir()?;
+                let trusted = is_trusted_dir(&home, &cwd);
+                handle_plugins_cmd(&home, &cwd, trusted, action)
+            }
+            Commands::Prompt { action } => {
+                let cwd = std::env::current_dir()?;
+                let trusted = is_trusted_dir(&home, &cwd);
+                handle_prompt_cmd(&home, &cwd, trusted, action.as_deref())
+            }
+            Commands::Sessions { limit, all } => {
+                let cwd = std::env::current_dir()?;
+                print_sessions(&home, &cwd, limit, all);
+                Ok(())
+            }
+            Commands::Doctor => {
+                let cwd = std::env::current_dir()?;
+                run_doctor(&home, &cwd)
+            }
             Commands::View { path, session } => {
                 let sdir = session
                     .or_else(|| std::env::var("NEO_SESSION").ok().map(PathBuf::from))
@@ -227,22 +307,26 @@ async fn run() -> Result<()> {
                 Ok(())
             }
             Commands::Mcp { action } => {
+                let cwd = std::env::current_dir()?;
+                let trusted = is_trusted_dir(&home, &cwd);
                 let cfg = Config::load_global(&home)?;
+                let servers = effective_mcp_servers(&home, &cwd, trusted, &cfg);
                 match action {
                     McpCmd::Servers => {
-                        for name in cfg.mcp_servers.keys() {
+                        for name in servers.keys() {
                             println!("{name}");
                         }
                         Ok(())
                     }
                     McpCmd::Tools { server } => {
-                        let out = neo::mcp::list_tools(&cfg, &server).await?;
+                        let out = neo::mcp::list_tools_from(&servers, &server).await?;
                         println!("{out}");
                         Ok(())
                     }
                     McpCmd::Call { server, tool, args } => {
                         let parsed: serde_json::Value = serde_json::from_str(&args)?;
-                        let out = neo::mcp::call_tool(&cfg, &server, &tool, parsed).await?;
+                        let out =
+                            neo::mcp::call_tool_from(&servers, &server, &tool, parsed).await?;
                         println!("{out}");
                         Ok(())
                     }
@@ -329,17 +413,45 @@ async fn run() -> Result<()> {
         cfg.reasoning_effort = Some(effort);
     }
     if let Some(tools) = cli.tools {
-        cfg.tools = tools
-            .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if !cfg.has_tool("bash") {
-            cfg.tools.insert(0, "bash".to_string());
+        let mut parsed_tools = Vec::new();
+        for raw in tools {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t != "bash" && !is_optional_tool(t) {
+                return Err(NeoError::Message(format!(
+                    "unknown tool `{t}` (supported: bash, subagent)"
+                )));
+            }
+            if !parsed_tools.iter().any(|x| x == t) {
+                parsed_tools.push(t.to_string());
+            }
         }
+        if !parsed_tools.iter().any(|x| x == "bash") {
+            parsed_tools.insert(0, "bash".to_string());
+        }
+        cfg.tools = parsed_tools;
     }
     if cli.subagents {
         cfg.enable_tool("subagent");
+    }
+    if let Some(sp) = cli.system_prompt {
+        cfg.system_prompt = Some(sp);
+        cfg.system_prompt_file = None;
+    }
+    if let Some(spf) = cli.system_prompt_file {
+        cfg.system_prompt_file = Some(spf);
+        cfg.system_prompt = None;
+    }
+    if let Some(append) = cli.append_system_prompt {
+        cfg.system_prompt_append = Some(append);
+    }
+    for name in cli.enable_plugin {
+        cfg.enable_plugin(&name);
+    }
+    for name in cli.disable_plugin {
+        cfg.disable_plugin(&name);
     }
     if let Some(mt) = cli.max_turns {
         cfg.max_turns = mt;
@@ -355,6 +467,7 @@ async fn run() -> Result<()> {
     let workdir = cfg.workdir.clone();
     let trusted = resolve_trust(&home, &workdir, cli.prompt.is_none())?;
     let mut agent = Agent::open(home, session_dir, cfg)?;
+    agent.set_trusted(trusted);
     agent.save_config()?;
 
     if let Some(prompt) = cli.prompt {
@@ -515,25 +628,35 @@ fn handle_tools_cmd(
 ) -> Result<()> {
     let mut cfg = Config::load_global(home)?;
     match (action, name) {
-        (None, _) => {
-            println!("enabled tools: {}", cfg.tools.join(", "));
-            println!("optional tools: subagent (enable with `neo tools enable subagent`)");
+        (None, _) | (Some("list"), _) => {
+            println!("  [on]  bash      Core execution tool (always enabled)");
+            for (tool, desc) in OPTIONAL_TOOLS {
+                let mark = if cfg.has_tool(tool) { "on " } else { "off" };
+                println!("  [{mark}] {tool:<9} {desc}");
+            }
+            println!(
+                "\nToggle optional tools: `neo tools enable <name>` | `neo tools disable <name>`"
+            );
             Ok(())
         }
-        (Some("enable"), Some("subagent")) => {
-            cfg.enable_tool("subagent");
+        (Some("enable"), Some(tool)) if is_optional_tool(tool) => {
+            cfg.enable_tool(tool);
             cfg.save_global(home)?;
             println!(
-                "Enabled `subagent` tool in ~/.neo/config.json (tools: {}).",
+                "Enabled `{tool}` in ~/.neo/config.json (tools: {}).",
                 cfg.tools.join(", ")
             );
             Ok(())
         }
-        (Some("disable"), Some("subagent")) => {
-            cfg.disable_tool("subagent");
+        (Some("enable"), Some("bash")) => {
+            println!("`bash` is always enabled.");
+            Ok(())
+        }
+        (Some("disable"), Some(tool)) if is_optional_tool(tool) => {
+            cfg.disable_tool(tool);
             cfg.save_global(home)?;
             println!(
-                "Disabled `subagent` tool in ~/.neo/config.json (tools: {}).",
+                "Disabled `{tool}` in ~/.neo/config.json (tools: {}).",
                 cfg.tools.join(", ")
             );
             Ok(())
@@ -542,9 +665,332 @@ fn handle_tools_cmd(
             "`bash` is the core execution tool and cannot be disabled".into(),
         )),
         _ => Err(NeoError::Message(
-            "usage: neo tools [enable|disable] subagent".into(),
+            "usage: neo tools [list | enable <tool> | disable <tool>] (optional tools: subagent)"
+                .into(),
         )),
     }
+}
+
+fn handle_plugins_cmd(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    trusted: bool,
+    action: Option<PluginCmd>,
+) -> Result<()> {
+    let mut cfg = Config::load_global(home)?;
+    match action.unwrap_or(PluginCmd::List) {
+        PluginCmd::List => {
+            let plugins = discover_plugins(home, cwd, trusted, &cfg);
+            if plugins.is_empty() {
+                println!("No plugins found.");
+                println!(
+                    "Create one with `neo plugins init <name>` (stored in ~/.neo/plugins/<name>/)."
+                );
+                return Ok(());
+            }
+            for p in plugins {
+                let mark = if p.load_error.is_some() {
+                    "err"
+                } else if p.enabled {
+                    "on "
+                } else {
+                    "off"
+                };
+                let desc = p
+                    .load_error
+                    .as_deref()
+                    .or(p.manifest.description.as_deref())
+                    .unwrap_or("");
+                let caps = p.capabilities_summary();
+                println!("  [{mark}] {:<18} {:<8} ({caps})  {desc}", p.name, p.scope);
+            }
+            println!("\nManage plugins: `neo plugins enable|disable|info|init <name>`");
+            Ok(())
+        }
+        PluginCmd::Enable { name } => {
+            cfg.enable_plugin(&name);
+            cfg.save_global(home)?;
+            println!("Enabled plugin `{name}` in ~/.neo/config.json.");
+            Ok(())
+        }
+        PluginCmd::Disable { name } => {
+            cfg.disable_plugin(&name);
+            cfg.save_global(home)?;
+            println!("Disabled plugin `{name}` in ~/.neo/config.json.");
+            Ok(())
+        }
+        PluginCmd::Info { name } => {
+            let plugins = discover_plugins(home, cwd, trusted, &cfg);
+            let Some(p) = plugins.into_iter().find(|p| p.name == name) else {
+                return Err(NeoError::Message(format!("plugin `{name}` not found")));
+            };
+            println!("name:        {}", p.name);
+            println!(
+                "status:      {}",
+                if p.enabled { "enabled" } else { "disabled" }
+            );
+            println!("scope:       {}", p.scope);
+            println!("path:        {}", p.dir.display());
+            if let Some(v) = &p.manifest.version {
+                println!("version:     {v}");
+            }
+            if let Some(d) = &p.manifest.description {
+                println!("description: {d}");
+            }
+            if let Some(err) = &p.load_error {
+                println!("error:       {err}");
+            }
+            let skills: Vec<String> = p.skills().into_iter().map(|s| s.name).collect();
+            if !skills.is_empty() {
+                println!("skills:      {}", skills.join(", "));
+            }
+            if !p.manifest.mcp_servers.is_empty() {
+                let names: Vec<&str> = p.manifest.mcp_servers.keys().map(String::as_str).collect();
+                println!("mcp:         {}", names.join(", "));
+            }
+            if !p.manifest.tools.is_empty() {
+                println!("tools:       {}", p.manifest.tools.join(", "));
+            }
+            if let Some(hook) = p.resolved_pre_bash_hook() {
+                println!("pre_bash:    {hook}");
+            }
+            if p.prompt_text().is_some() {
+                println!("prompt:      yes");
+            }
+            Ok(())
+        }
+        PluginCmd::Init { name } => {
+            let dir = scaffold_plugin(home, &name)?;
+            println!("Created plugin `{name}` at {}", dir.display());
+            println!(
+                "Edit {}/plugin.json to configure skills, MCP servers, prompt snippets, or hooks.",
+                dir.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn handle_prompt_cmd(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    trusted: bool,
+    action: Option<&str>,
+) -> Result<()> {
+    let mut cfg = Config::load_global(home)?;
+    cfg.workdir = cwd.to_path_buf();
+    let user_prompt_path = home.join("prompt.md");
+
+    match action.unwrap_or("show") {
+        "show" => {
+            let (base, source) = resolve_base_system_prompt(home, &cfg)?;
+            let plugins = active_plugins(home, cwd, trusted, &cfg);
+            let tools = effective_tools(&cfg, &plugins);
+            let tools_line = if tools.iter().any(|t| t == "subagent") {
+                "Tools: bash, subagent."
+            } else {
+                "Tool: bash."
+            };
+            let plugin_prompts = effective_plugin_prompts(&plugins);
+            let rendered = render_system_prompt(
+                &base,
+                &cfg,
+                &plugin_prompts,
+                tools_line,
+                &home.join("sessions/<id>/transcript.json"),
+                &default_neo_bin(),
+            );
+            println!("source: {source}");
+            if let Some(append) = &cfg.system_prompt_append {
+                println!("append: {} chars", append.chars().count());
+            }
+            if !plugin_prompts.is_empty() {
+                let names: Vec<&str> = plugin_prompts.iter().map(|(n, _)| n.as_str()).collect();
+                println!("plugin prompts: {}", names.join(", "));
+            }
+            println!(
+                "length: {} words ({} chars)\n---\n{}",
+                rendered.split_whitespace().count(),
+                rendered.chars().count(),
+                rendered
+            );
+            Ok(())
+        }
+        "path" => {
+            println!("{}", user_prompt_path.display());
+            Ok(())
+        }
+        "init" => {
+            if user_prompt_path.exists() {
+                println!(
+                    "Custom prompt already exists at {}",
+                    user_prompt_path.display()
+                );
+            } else {
+                write_atomic(&user_prompt_path, DEFAULT_PROMPT.as_bytes())?;
+                println!(
+                    "Wrote default system prompt to {}\nEdit this file to customize Neo's system prompt globally.",
+                    user_prompt_path.display()
+                );
+            }
+            Ok(())
+        }
+        "reset" => {
+            cfg.system_prompt = None;
+            cfg.system_prompt_file = None;
+            cfg.system_prompt_append = None;
+            cfg.save_global(home)?;
+            if user_prompt_path.exists() {
+                println!(
+                    "Cleared prompt overrides in ~/.neo/config.json.\nNote: {} still exists; remove it to return to the built-in default.",
+                    user_prompt_path.display()
+                );
+            } else {
+                println!("Reset system prompt to built-in default.");
+            }
+            Ok(())
+        }
+        other => Err(NeoError::Message(format!(
+            "unknown prompt action `{other}` (use: show | path | init | reset)"
+        ))),
+    }
+}
+
+fn print_sessions(home: &std::path::Path, cwd: &std::path::Path, limit: usize, all: bool) {
+    let target = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let metas = collect_session_metas(home, if all { limit } else { limit * 5 });
+    let filtered: Vec<_> = metas
+        .into_iter()
+        .filter(|(_, m)| {
+            if all {
+                return true;
+            }
+            let mdir = std::fs::canonicalize(&m.workdir).unwrap_or_else(|_| m.workdir.clone());
+            mdir == target
+        })
+        .take(limit)
+        .collect();
+
+    if filtered.is_empty() {
+        println!(
+            "No sessions found{}.",
+            if all {
+                ""
+            } else {
+                " for this directory (try `neo sessions --all`)"
+            }
+        );
+        return;
+    }
+
+    println!(
+        "{:<24} {:<18} {:>5} {:>7}  WORKDIR",
+        "SESSION", "MODEL", "TURNS", "COST"
+    );
+    for (name, m) in filtered {
+        let cost = if m.cost_known {
+            format!("${:.2}", m.cost_usd)
+        } else {
+            "-".into()
+        };
+        println!(
+            "{:<24} {:<18} {:>5} {:>7}  {}",
+            &name[..name.len().min(24)],
+            &m.model[..m.model.len().min(18)],
+            m.turn,
+            cost,
+            m.workdir.display()
+        );
+    }
+    println!(
+        "\nResume latest here: `neo -c`  |  Resume specific: `neo --session ~/.neo/sessions/<id>`"
+    );
+}
+
+fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
+    println!("neo doctor · v{VERSION}");
+    println!("  binary:   {}", default_neo_bin());
+    println!("  home:     {}", home.display());
+    println!("  workdir:  {}", cwd.display());
+
+    let cfg = match Config::load_global(home) {
+        Ok(c) => {
+            println!("  config:   ok ({})", home.join("config.json").display());
+            c
+        }
+        Err(e) => {
+            println!("  config:   ERROR ({e})");
+            return Err(e);
+        }
+    };
+
+    let store = AuthStore::new(home.to_path_buf());
+    let auth_state = if store.plan_signs(&cfg.provider, &cfg.auth, &cfg.api_base, &cfg.api_key_env)
+    {
+        "ok (ChatGPT subscription)".to_string()
+    } else if store.resolve_api_key(&cfg.api_key_env).is_some() {
+        format!("ok ({})", cfg.api_key_env)
+    } else if cfg.auth == "none" {
+        "ok (auth disabled)".to_string()
+    } else {
+        format!("not signed in (run `neo login` or set {})", cfg.api_key_env)
+    };
+    println!("  auth:     {auth_state}");
+    println!("  model:    {} ({})", cfg.model, cfg.provider);
+
+    let trusted = is_trusted_dir(home, cwd);
+    println!(
+        "  trust:    {}",
+        if trusted { "trusted" } else { "untrusted" }
+    );
+
+    match resolve_base_system_prompt(home, &cfg) {
+        Ok((_, src)) => println!("  prompt:   {src}"),
+        Err(e) => println!("  prompt:   ERROR ({e})"),
+    }
+
+    let plugins = discover_plugins(home, cwd, trusted, &cfg);
+    let enabled_plugins: Vec<_> = plugins
+        .iter()
+        .filter(|p| p.enabled && p.load_error.is_none())
+        .collect();
+    let tools = effective_tools(&cfg, &plugins);
+    println!("  tools:    {}", tools.join(", "));
+    println!(
+        "  plugins:  {} enabled / {} discovered",
+        enabled_plugins.len(),
+        plugins.len()
+    );
+    for p in &plugins {
+        if let Some(err) = &p.load_error {
+            println!("    ! plugin `{}`: {err}", p.name);
+        }
+    }
+
+    let bash_ok = std::process::Command::new("bash")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    println!("  bash:     {}", if bash_ok { "ok" } else { "MISSING" });
+
+    let sandbox_bin = if cfg!(target_os = "macos") {
+        "sandbox-exec"
+    } else {
+        "bwrap"
+    };
+    let sandbox_ok = std::process::Command::new("which")
+        .arg(sandbox_bin)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    println!(
+        "  sandbox:  {} ({sandbox_bin})",
+        if sandbox_ok {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    Ok(())
 }
 
 async fn handle_login(
@@ -599,12 +1045,13 @@ fn resolve_trust(
     }
     let has_repo_context = workdir.join("AGENTS.md").is_file()
         || workdir.join("CLAUDE.md").is_file()
-        || workdir.join(".neo").join("skills").is_dir();
+        || workdir.join(".neo").join("skills").is_dir()
+        || workdir.join(".neo").join("plugins").is_dir();
     if !has_repo_context || !interactive || !io::stdin().is_terminal() {
         return Ok(false);
     }
     eprint!(
-        "Trust {} to load its AGENTS.md and .neo/skills? [y/N]: ",
+        "Trust {} to load its AGENTS.md, .neo/skills, and .neo/plugins? [y/N]: ",
         workdir.display()
     );
     io::stderr().flush()?;

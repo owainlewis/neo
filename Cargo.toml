@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/owainlewis/neo"
-description = "Ultra-minimalist coding agent harness in Rust"
+description = "Minimal, fast coding agent in Rust with customizable prompts, tools, and plugins"
 
 [lib]
 name = "neo"

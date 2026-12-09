@@ -46,6 +46,10 @@ pub struct Config {
     pub context_window: Option<u64>,
     pub sandbox: bool,
     pub tools: Vec<String>,
+    pub disabled_plugins: Vec<String>,
+    pub system_prompt: Option<String>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub system_prompt_append: Option<String>,
     pub max_subagent_depth: u8,
     pub allow_env: Vec<String>,
     pub pre_bash_hook: Option<String>,
@@ -72,6 +76,10 @@ impl Default for Config {
             context_window: None,
             sandbox: false,
             tools: vec!["bash".to_string()],
+            disabled_plugins: Vec::new(),
+            system_prompt: None,
+            system_prompt_file: None,
+            system_prompt_append: None,
             max_subagent_depth: 2,
             allow_env: Vec::new(),
             pre_bash_hook: None,
@@ -124,6 +132,20 @@ impl Config {
     pub fn disable_tool(&mut self, name: &str) {
         if name != "bash" {
             self.tools.retain(|t| t != name);
+        }
+    }
+
+    pub fn is_plugin_enabled(&self, name: &str) -> bool {
+        !self.disabled_plugins.iter().any(|p| p == name)
+    }
+
+    pub fn enable_plugin(&mut self, name: &str) {
+        self.disabled_plugins.retain(|p| p != name);
+    }
+
+    pub fn disable_plugin(&mut self, name: &str) {
+        if !self.disabled_plugins.iter().any(|p| p == name) {
+            self.disabled_plugins.push(name.to_string());
         }
     }
 
@@ -347,6 +369,18 @@ pub fn build_context_block(
     mcp_names: &[String],
     neo_bin: &str,
 ) -> String {
+    let skills = discover_skills(home, workdir, trusted);
+    build_context_block_with_skills(home, workdir, trusted, &skills, mcp_names, neo_bin)
+}
+
+pub fn build_context_block_with_skills(
+    home: &Path,
+    workdir: &Path,
+    trusted: bool,
+    skills: &[SkillEntry],
+    mcp_names: &[String],
+    neo_bin: &str,
+) -> String {
     let mut parts = Vec::new();
     let branch = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -396,7 +430,6 @@ pub fn build_context_block(
         }
     }
 
-    let skills = discover_skills(home, workdir, trusted);
     if !skills.is_empty() {
         let rows: Vec<String> = skills
             .iter()
@@ -434,15 +467,91 @@ pub struct SkillEntry {
 
 pub fn discover_skills(home: &Path, workdir: &Path, trusted: bool) -> Vec<SkillEntry> {
     let mut by_name: BTreeMap<String, SkillEntry> = BTreeMap::new();
-    collect_skills(&home.join("skills"), "user", &mut by_name);
+    collect_skills_from_dir(&home.join("skills"), "user", &mut by_name);
     if trusted {
-        collect_skills(
+        collect_skills_from_dir(
             &workdir.join(".neo").join("skills"),
             "project",
             &mut by_name,
         );
     }
     by_name.into_values().collect()
+}
+
+/// Resolve the base system prompt template (before placeholder substitution and appends)
+/// along with a human-readable label of where it came from.
+pub fn resolve_base_system_prompt(home: &Path, cfg: &Config) -> Result<(String, String)> {
+    if let Some(inline) = cfg.system_prompt.as_deref()
+        && !inline.trim().is_empty()
+    {
+        return Ok((inline.to_string(), "config (inline)".to_string()));
+    }
+    if let Some(file_path) = cfg.system_prompt_file.as_ref() {
+        let resolved = expand_tilde_or_relative(file_path, &cfg.workdir);
+        let text = fs::read_to_string(&resolved).map_err(|e| {
+            NeoError::Message(format!(
+                "failed to read system_prompt_file `{}`: {e}",
+                resolved.display()
+            ))
+        })?;
+        return Ok((text, format!("file: {}", resolved.display())));
+    }
+    let user_prompt = home.join("prompt.md");
+    if user_prompt.is_file() {
+        let text = fs::read_to_string(&user_prompt)?;
+        if !text.trim().is_empty() {
+            return Ok((text, format!("file: {}", user_prompt.display())));
+        }
+    }
+    Ok((
+        crate::DEFAULT_PROMPT.to_string(),
+        "built-in default".to_string(),
+    ))
+}
+
+/// Render the final system prompt from base template, `system_prompt_append`,
+/// enabled plugin prompt snippets, and runtime placeholders.
+pub fn render_system_prompt(
+    base: &str,
+    cfg: &Config,
+    plugin_prompts: &[(String, String)],
+    tools_line: &str,
+    transcript_path: &Path,
+    neo_bin: &str,
+) -> String {
+    let mut full = base.trim_end().to_string();
+    if let Some(append) = cfg.system_prompt_append.as_deref() {
+        let trimmed = append.trim();
+        if !trimmed.is_empty() {
+            full.push_str("\n\n");
+            full.push_str(trimmed);
+        }
+    }
+    for (plugin_name, snippet) in plugin_prompts {
+        let trimmed = snippet.trim();
+        if !trimmed.is_empty() {
+            full.push_str(&format!(
+                "\n\n<plugin name=\"{plugin_name}\">\n{trimmed}\n</plugin>"
+            ));
+        }
+    }
+    full.replace("{tools_line}", tools_line)
+        .replace("{transcript_path}", &transcript_path.display().to_string())
+        .replace("{neo_bin}", neo_bin)
+}
+
+fn expand_tilde_or_relative(path: &Path, workdir: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if path.is_relative() {
+        workdir.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 pub fn load_skill_prompt(skill: &SkillEntry, args: &str) -> Result<String> {
@@ -463,7 +572,11 @@ pub fn load_skill_prompt(skill: &SkillEntry, args: &str) -> Result<String> {
     }
 }
 
-fn collect_skills(dir: &Path, scope: &'static str, out: &mut BTreeMap<String, SkillEntry>) {
+pub fn collect_skills_from_dir(
+    dir: &Path,
+    scope: &'static str,
+    out: &mut BTreeMap<String, SkillEntry>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

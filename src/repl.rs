@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -21,9 +24,31 @@ use ratatui::{Frame, Terminal};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::agent::{Agent, AgentEvent, TurnResult};
+use crate::plugins::{
+    OPTIONAL_TOOLS, active_plugins, discover_plugins, effective_skills, is_optional_tool,
+};
 use crate::providers::{KNOWN_MODELS, default_context_window, fetch_remote_models};
-use crate::session::{Config, discover_skills, load_skill_prompt, new_session_dir};
+use crate::session::{Config, collect_session_metas, load_skill_prompt, new_session_dir};
 use crate::{NeoError, Result, VERSION};
+
+const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "/model",
+    "/prompt",
+    "/tools",
+    "/plugins",
+    "/skills",
+    "/effort",
+    "/sandbox",
+    "/verbose",
+    "/sessions",
+    "/context",
+    "/stats",
+    "/login",
+    "/new",
+    "/clear",
+    "/help",
+    "/exit",
+];
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -44,7 +69,7 @@ impl TerminalGuard {
     fn enter(workdir: &Path) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         let name = workdir
             .file_name()
             .and_then(|n| n.to_str())
@@ -60,13 +85,19 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = self.terminal.show_cursor();
     }
 }
 
 enum InputMsg {
     Key(KeyEvent),
+    Paste(String),
     Resize,
 }
 
@@ -78,6 +109,8 @@ struct HeaderSnapshot {
     branch: Option<String>,
     auth_label: String,
     tools: String,
+    active_plugins: usize,
+    custom_prompt: bool,
     sandbox: bool,
     turn: u64,
     last_context_tokens: u64,
@@ -89,7 +122,15 @@ struct HeaderSnapshot {
 }
 
 impl HeaderSnapshot {
-    fn from_agent(agent: &Agent) -> Self {
+    fn from_agent(agent: &Agent, trusted: bool) -> Self {
+        let plugins = active_plugins(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
+        let eff_tools = agent.effective_tools_for_session();
+        let custom_prompt = agent.prompt_source != "built-in default"
+            || agent
+                .cfg
+                .system_prompt_append
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
         Self {
             model: agent.cfg.model.clone(),
             effort: agent
@@ -100,7 +141,9 @@ impl HeaderSnapshot {
             dir: shorten_home(&agent.cfg.workdir),
             branch: git_branch(&agent.cfg.workdir),
             auth_label: auth_status_label(agent),
-            tools: agent.cfg.tools.join(", "),
+            tools: eff_tools.join(", "),
+            active_plugins: plugins.len(),
+            custom_prompt,
             sandbox: agent.cfg.sandbox,
             turn: agent.meta.turn,
             last_context_tokens: agent.meta.last_context_tokens,
@@ -166,6 +209,7 @@ struct App {
     verbose: bool,
     last_turn_s: Option<f64>,
     last_models: Vec<(String, Option<String>)>,
+    slash_candidates: Vec<String>,
     header: HeaderSnapshot,
     spinner_tick: usize,
     last_ctrl_c: Option<Instant>,
@@ -174,10 +218,26 @@ struct App {
 }
 
 impl App {
-    fn new(agent: &Agent) -> Self {
+    fn new(agent: &Agent, trusted: bool) -> Self {
         let history = load_history(&agent.home.join("history.txt"));
-        Self {
-            blocks: Vec::new(),
+        let mut blocks = hydrate_blocks_from_items(&agent.items);
+        if !blocks.is_empty() {
+            let sid = agent
+                .session_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session");
+            blocks.insert(
+                0,
+                Block::Note {
+                    glyph: "↺",
+                    color: C_ACCENT,
+                    text: format!("resumed {sid} · {} turn(s)", agent.meta.turn),
+                },
+            );
+        }
+        let mut app = Self {
+            blocks,
             input: String::new(),
             cursor: 0,
             history,
@@ -186,12 +246,36 @@ impl App {
             verbose: false,
             last_turn_s: None,
             last_models: Vec::new(),
-            header: HeaderSnapshot::from_agent(agent),
+            slash_candidates: Vec::new(),
+            header: HeaderSnapshot::from_agent(agent, trusted),
             spinner_tick: 0,
             last_ctrl_c: None,
             running: None,
             should_quit: false,
+        };
+        app.refresh_slash_candidates(agent, trusted);
+        app
+    }
+
+    fn refresh_slash_candidates(&mut self, agent: &Agent, trusted: bool) {
+        let mut cmds: Vec<String> = BUILTIN_SLASH_COMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for s in effective_skills(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg) {
+            let slash = format!("/{}", s.name);
+            if !cmds.contains(&slash) {
+                cmds.push(slash);
+            }
         }
+        self.slash_candidates = cmds;
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.input.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
+        self.history_idx = None;
     }
 
     fn push_note(&mut self, glyph: &'static str, color: Color, text: impl Into<String>) {
@@ -410,7 +494,7 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
     }
 
     let mut guard = TerminalGuard::enter(&agent.cfg.workdir)?;
-    let mut app = App::new(&agent);
+    let mut app = App::new(&agent, trusted);
     let mut idle_agent: Option<Agent> = Some(agent);
 
     let stop_reader = Arc::new(AtomicBool::new(false));
@@ -424,6 +508,11 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                         match ev {
                             Event::Key(k) if k.kind == KeyEventKind::Press => {
                                 if in_tx.send(InputMsg::Key(k)).is_err() {
+                                    break;
+                                }
+                            }
+                            Event::Paste(text) => {
+                                if in_tx.send(InputMsg::Paste(text)).is_err() {
                                     break;
                                 }
                             }
@@ -451,10 +540,12 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                 if app.running.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                 }
-                poll_running(&mut app, &mut idle_agent);
+                poll_running(&mut app, &mut idle_agent, trusted);
                 if idle_agent.is_some()
                     && let Some(queued) = pending_prompt.take()
                 {
+                    app.blocks.push(Block::User(queued.clone()));
+                    app.scroll_from_bottom = 0;
                     start_turn(&mut app, &mut idle_agent, queued, trusted);
                 }
             }
@@ -462,6 +553,10 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                 let Some(msg) = maybe_msg else { break };
                 match msg {
                     InputMsg::Resize => {}
+                    InputMsg::Paste(text) => {
+                        app.last_ctrl_c = None;
+                        app.insert_str(&text);
+                    }
                     InputMsg::Key(key) => {
                         if let Some(submitted) = handle_key(&mut app, key, guard.terminal.size().map(|s| s.height).unwrap_or(24)) {
                             let home_hist = idle_agent
@@ -476,10 +571,12 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                                     match handle_slash(&submitted, ag, trusted, &mut app).await? {
                                         SlashOutcome::Exit => app.should_quit = true,
                                         SlashOutcome::Handled => {
-                                            app.header = HeaderSnapshot::from_agent(ag);
+                                            app.header = HeaderSnapshot::from_agent(ag, trusted);
+                                            app.refresh_slash_candidates(ag, trusted);
                                         }
                                         SlashOutcome::RunPrompt(expanded) => {
-                                            app.header = HeaderSnapshot::from_agent(ag);
+                                            app.header = HeaderSnapshot::from_agent(ag, trusted);
+                                            app.refresh_slash_candidates(ag, trusted);
                                             start_turn(&mut app, &mut idle_agent, expanded, trusted);
                                         }
                                     }
@@ -497,7 +594,7 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                         }
                     }
                 }
-                poll_running(&mut app, &mut idle_agent);
+                poll_running(&mut app, &mut idle_agent, trusted);
             }
         }
     }
@@ -544,7 +641,7 @@ fn start_turn(app: &mut App, idle_agent: &mut Option<Agent>, prompt: String, tru
     });
 }
 
-fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>) {
+fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>, trusted: bool) {
     let mut drained = Vec::new();
     let mut finished = None;
     if let Some(run) = app.running.as_mut() {
@@ -566,7 +663,8 @@ fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>) {
             }
         }
         app.last_turn_s = Some(elapsed);
-        app.header = HeaderSnapshot::from_agent(&ag);
+        app.header = HeaderSnapshot::from_agent(&ag, trusted);
+        app.refresh_slash_candidates(&ag, trusted);
         *idle_agent = Some(ag);
         match res {
             Ok(turn) => {
@@ -634,6 +732,15 @@ fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> 
         (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
         }
+        (KeyCode::Tab, _) => {
+            if let Some(completed) = complete_slash_input(&app.input, &app.slash_candidates) {
+                app.input = completed;
+                app.cursor = app.input.len();
+            }
+        }
+        (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
+            app.insert_char('\n');
+        }
         (KeyCode::Enter, _) => {
             let trimmed = app.input.trim().to_string();
             app.input.clear();
@@ -679,18 +786,21 @@ fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> 
 
 fn draw_ui(frame: &mut Frame<'_>, app: &App) {
     let area = frame.area();
+    let input_rows = (app.input.lines().count().max(1) + usize::from(app.input.ends_with('\n')))
+        .clamp(1, 5) as u16;
+    let composer_h = input_rows + 2; // rule + input lines + telemetry footer
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Header + top rule
-            Constraint::Min(3),    // Scrollable conversation canvas
-            Constraint::Length(3), // Bottom rule + composer + telemetry footer
+            Constraint::Length(2),          // Header + top rule
+            Constraint::Min(3),             // Scrollable conversation canvas
+            Constraint::Length(composer_h), // Bottom rule + composer + telemetry footer
         ])
         .split(area);
 
     draw_header(frame, chunks[0], app);
     draw_canvas(frame, chunks[1], app);
-    draw_composer(frame, chunks[2], app);
+    draw_composer(frame, chunks[2], app, input_rows as usize);
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -702,10 +812,15 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .map(|b| format!(" ({b})"))
         .unwrap_or_default();
     let left_plain = format!("  λ neo   {} · {} · {}{branch}", h.model, h.effort, h.dir);
-    let right_plain = if h.sandbox {
-        format!("{} · sandbox  ", h.auth_label)
+    let plugin_tag = if h.active_plugins > 0 {
+        format!(" · {}p", h.active_plugins)
     } else {
-        format!("{} · {}  ", h.auth_label, h.tools)
+        String::new()
+    };
+    let right_plain = if h.sandbox {
+        format!("{} · sandbox{plugin_tag}  ", h.auth_label)
+    } else {
+        format!("{} · {}{plugin_tag}  ", h.auth_label, h.tools)
     };
     let gap = w.saturating_sub(left_plain.chars().count() + right_plain.chars().count());
 
@@ -739,13 +854,14 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         top_spans.push(Span::styled(" · ", Style::default().fg(C_FAINT)));
         if h.sandbox {
-            top_spans.push(Span::styled("sandbox  ", Style::default().fg(C_SAGE)));
+            top_spans.push(Span::styled("sandbox", Style::default().fg(C_SAGE)));
         } else {
-            top_spans.push(Span::styled(
-                format!("{}  ", h.tools),
-                Style::default().fg(C_MUTED),
-            ));
+            top_spans.push(Span::styled(h.tools.clone(), Style::default().fg(C_MUTED)));
         }
+        if !plugin_tag.is_empty() {
+            top_spans.push(Span::styled(plugin_tag, Style::default().fg(C_ACCENT)));
+        }
+        top_spans.push(Span::raw("  "));
     }
 
     let rule_w = w.saturating_sub(4);
@@ -763,27 +879,31 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let width = area.width.max(20) as usize;
 
     if app.blocks.is_empty() && app.running.is_none() {
+        let mut status_parts = vec![
+            format!("v{VERSION}"),
+            app.header.auth_label.clone(),
+            app.header.tools.clone(),
+        ];
+        if app.header.active_plugins > 0 {
+            status_parts.push(format!("{} plugin(s)", app.header.active_plugins));
+        }
+        if app.header.custom_prompt {
+            status_parts.push("custom prompt".to_string());
+        }
+        status_parts.push(if app.header.sandbox {
+            "sandbox on".to_string()
+        } else {
+            "sandbox off".to_string()
+        });
         lines.push(Line::default());
         lines.push(Line::from(vec![
             Span::raw("  "),
-            Span::styled(
-                format!(
-                    "v{VERSION} · {} · {} · {}",
-                    app.header.auth_label,
-                    app.header.tools,
-                    if app.header.sandbox {
-                        "sandbox on"
-                    } else {
-                        "sandbox off"
-                    }
-                ),
-                Style::default().fg(C_MUTED),
-            ),
+            Span::styled(status_parts.join(" · "), Style::default().fg(C_MUTED)),
         ]));
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                "type a task, or /model · /skills · /effort · /help",
+                "type a task, or /model · /prompt · /tools · /plugins · /skills · /help",
                 Style::default().fg(C_FAINT),
             ),
         ]));
@@ -947,7 +1067,7 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(para, area);
 }
 
-fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize) {
     let w = area.width as usize;
     let scroll_badge = if app.scroll_from_bottom > 0 {
         " ↑ scrolled (Esc to jump) "
@@ -968,17 +1088,66 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ])
     };
 
-    // Visible slice of composer input if longer than terminal width.
-    let prompt_cols = 4usize; // "  λ "
+    let prompt_cols = 4usize; // "  λ " or "  │ "
     let avail = w.saturating_sub(prompt_cols + 2).max(8);
-    let cursor_chars = app.input[..app.cursor].chars().count();
-    let start_char = cursor_chars.saturating_sub(avail.saturating_sub(1));
-    let visible_text: String = app.input.chars().skip(start_char).take(avail).collect();
-    let input_line = Line::from(vec![
-        Span::raw("  "),
-        Span::styled("λ ", Style::default().fg(C_ACCENT)),
-        Span::raw(visible_text),
-    ]);
+
+    // Split input into logical lines while preserving trailing newline line.
+    let mut logical_lines: Vec<&str> = app.input.split('\n').collect();
+    if logical_lines.is_empty() {
+        logical_lines.push("");
+    }
+    let before_cursor = &app.input[..app.cursor];
+    let cursor_line_idx = before_cursor.matches('\n').count();
+    let cursor_col_in_line = before_cursor
+        .rsplit('\n')
+        .next()
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+
+    let visible_start_line = cursor_line_idx.saturating_sub(input_rows.saturating_sub(1));
+    let ghost = if logical_lines.len() == 1 && app.cursor == app.input.len() {
+        slash_ghost_suffix(&app.input, &app.slash_candidates)
+    } else {
+        None
+    };
+
+    let mut composer_lines: Vec<Line<'static>> = Vec::with_capacity(input_rows + 2);
+    composer_lines.push(rule_line);
+
+    let mut cursor_x = prompt_cols;
+    let mut cursor_y_offset = 1u16;
+
+    for row in 0..input_rows {
+        let idx = visible_start_line + row;
+        let line_text = logical_lines.get(idx).copied().unwrap_or("");
+        let start_char = if idx == cursor_line_idx {
+            cursor_col_in_line.saturating_sub(avail.saturating_sub(1))
+        } else {
+            0
+        };
+        let visible_text: String = line_text.chars().skip(start_char).take(avail).collect();
+        if idx == cursor_line_idx {
+            cursor_x = (prompt_cols + cursor_col_in_line.saturating_sub(start_char))
+                .min(w.saturating_sub(1));
+            cursor_y_offset = 1 + row as u16;
+        }
+        let mut spans = vec![
+            Span::raw("  "),
+            if idx == 0 {
+                Span::styled("λ ", Style::default().fg(C_ACCENT))
+            } else {
+                Span::styled("│ ", Style::default().fg(C_FAINT))
+            },
+            Span::raw(visible_text),
+        ];
+        if idx == 0
+            && let Some(suffix) = ghost.as_ref()
+        {
+            spans.push(Span::styled(suffix.clone(), Style::default().fg(C_FAINT)));
+            spans.push(Span::styled("  [Tab]", Style::default().fg(C_FAINT)));
+        }
+        composer_lines.push(Line::from(spans));
+    }
 
     // Bottom quiet telemetry bar.
     let h = &app.header;
@@ -1027,24 +1196,23 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         left_len = plain.chars().count();
     } else {
-        let s = "ready · pgup/pgdn scroll";
+        let s = "ready · shift+enter newline · tab complete";
         left_len = 2 + s.len();
         left_spans.push(Span::styled(s, Style::default().fg(C_FAINT)));
     }
 
-    let right_hint = "/model  /skills  /help  ";
+    let right_hint = "/model  /prompt  /plugins  /help  ";
     let gap = w.saturating_sub(left_len + right_hint.len());
     if gap >= 2 {
         left_spans.push(Span::raw(" ".repeat(gap)));
         left_spans.push(Span::styled(right_hint, Style::default().fg(C_FAINT)));
     }
+    composer_lines.push(Line::from(left_spans));
 
-    let para = Paragraph::new(vec![rule_line, input_line, Line::from(left_spans)]);
+    let para = Paragraph::new(composer_lines);
     frame.render_widget(para, area);
 
-    let cursor_col =
-        (prompt_cols + cursor_chars.saturating_sub(start_char)).min(w.saturating_sub(1)) as u16;
-    frame.set_cursor_position((area.x + cursor_col, area.y + 1));
+    frame.set_cursor_position((area.x + cursor_x as u16, area.y + cursor_y_offset));
 }
 
 fn visual_line_rows(line: &Line<'_>, width: usize) -> usize {
@@ -1260,16 +1428,28 @@ async fn handle_slash(
                     "/model [num|name]",
                     "switch model or provider live (--save)",
                 ),
-                ("/effort [low|medium|high]", "set reasoning effort (--save)"),
+                (
+                    "/prompt [set|append|file|reset]",
+                    "inspect or customize system prompt (--save)",
+                ),
+                (
+                    "/tools [enable|disable <tool>]",
+                    "list or toggle optional tools (--save)",
+                ),
+                (
+                    "/plugins [enable|disable|info]",
+                    "list or toggle modular plugins (--save)",
+                ),
                 ("/skills", "list skills (run any with /<skill> [args])"),
-                ("/tools [+|-subagent|save]", "toggle optional tools"),
-                ("/sandbox", "toggle OS write sandbox"),
+                ("/effort [low|medium|high]", "set reasoning effort (--save)"),
+                ("/sandbox [--save]", "toggle OS write sandbox"),
                 ("/verbose", "toggle bash command and output previews"),
-                ("/clear", "clear the viewport"),
-                ("/login", "sign in with ChatGPT"),
+                ("/sessions", "list recent sessions in this directory"),
                 ("/context", "show transcript.json path and context size"),
                 ("/stats", "show full session meter"),
+                ("/login", "sign in with ChatGPT"),
                 ("/new", "start a fresh session"),
+                ("/clear", "clear the viewport"),
                 ("/exit", "quit Neo"),
             ]
             .into_iter()
@@ -1277,7 +1457,7 @@ async fn handle_slash(
                 Line::from(vec![
                     Span::raw("  "),
                     Span::styled(
-                        format!("{c:<28}"),
+                        format!("{c:<32}"),
                         Style::default()
                             .fg(Color::White)
                             .add_modifier(Modifier::BOLD),
@@ -1290,12 +1470,12 @@ async fn handle_slash(
             app.scroll_from_bottom = 0;
         }
         "/skills" => {
-            let skills = discover_skills(&agent.home, &agent.cfg.workdir, trusted);
+            let skills = effective_skills(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
             if skills.is_empty() {
                 app.push_note(
                     "·",
                     C_MUTED,
-                    "no skills found (~/.neo/skills/*/SKILL.md or .neo/skills/*/SKILL.md)",
+                    "no skills found (~/.neo/skills/*/SKILL.md, .neo/skills, or enabled plugins)",
                 );
             } else {
                 let rows: Vec<Line<'static>> = skills
@@ -1314,6 +1494,48 @@ async fn handle_slash(
                             ),
                             Span::styled(one_line(&desc, 64), Style::default().fg(C_MUTED)),
                             Span::styled(format!("  {}", s.scope), Style::default().fg(C_FAINT)),
+                        ])
+                    })
+                    .collect();
+                app.blocks.push(Block::Plain(rows));
+                app.scroll_from_bottom = 0;
+            }
+        }
+        "/prompt" => handle_prompt_slash(cmd, agent, app)?,
+        "/plugins" | "/plugin" => handle_plugins_slash(&args[1..], agent, trusted, app)?,
+        "/sessions" => {
+            let target = std::fs::canonicalize(&agent.cfg.workdir)
+                .unwrap_or_else(|_| agent.cfg.workdir.clone());
+            let metas: Vec<_> = collect_session_metas(&agent.home, 40)
+                .into_iter()
+                .filter(|(_, m)| {
+                    let md =
+                        std::fs::canonicalize(&m.workdir).unwrap_or_else(|_| m.workdir.clone());
+                    md == target
+                })
+                .take(10)
+                .collect();
+            if metas.is_empty() {
+                app.push_note("·", C_MUTED, "no recorded sessions in this directory yet");
+            } else {
+                let rows: Vec<Line<'static>> = metas
+                    .into_iter()
+                    .map(|(name, m)| {
+                        let cost = if m.cost_known && m.cost_usd >= 0.005 {
+                            format!(" · ${:.2}", m.cost_usd)
+                        } else {
+                            String::new()
+                        };
+                        Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(
+                                format!("{:<24}", &name[..name.len().min(24)]),
+                                Style::default().fg(C_ACCENT),
+                            ),
+                            Span::styled(
+                                format!("{} · {} turns{cost}", m.model, m.turn),
+                                Style::default().fg(C_MUTED),
+                            ),
                         ])
                     })
                     .collect();
@@ -1348,10 +1570,23 @@ async fn handle_slash(
         "/sandbox" => {
             agent.cfg.sandbox = !agent.cfg.sandbox;
             agent.save_config()?;
+            if args.contains(&"--save") {
+                let mut global = Config::load_global(&agent.home)?;
+                global.sandbox = agent.cfg.sandbox;
+                global.save_global(&agent.home)?;
+            }
             app.push_note(
                 "✓",
                 C_SAGE,
-                format!("sandbox {}", if agent.cfg.sandbox { "on" } else { "off" }),
+                format!(
+                    "sandbox {}{}",
+                    if agent.cfg.sandbox { "on" } else { "off" },
+                    if args.contains(&"--save") {
+                        " · saved"
+                    } else {
+                        ""
+                    }
+                ),
             );
         }
         "/login" => match agent.store.login_chatgpt(&agent.client, false, false).await {
@@ -1396,51 +1631,12 @@ async fn handle_slash(
                 );
             }
         },
-        "/tools" => match args.get(1).copied() {
-            None => {
-                app.push_note(
-                    "·",
-                    C_MUTED,
-                    format!(
-                        "tools: {} (toggle: /tools +subagent | -subagent | save)",
-                        agent.cfg.tools.join(", ")
-                    ),
-                );
-            }
-            Some("+subagent" | "subagent") => {
-                agent.cfg.enable_tool("subagent");
-                agent.load_prompt();
-                agent.save_config()?;
-                app.push_note("✓", C_SAGE, "enabled subagent");
-            }
-            Some("-subagent") => {
-                agent.cfg.disable_tool("subagent");
-                agent.load_prompt();
-                agent.save_config()?;
-                app.push_note("✓", C_SAGE, "disabled subagent (bash only)");
-            }
-            Some("save") => {
-                let mut global = Config::load_global(&agent.home)?;
-                global.tools = agent.cfg.tools.clone();
-                global.save_global(&agent.home)?;
-                app.push_note(
-                    "✓",
-                    C_SAGE,
-                    format!("saved default tools ({})", global.tools.join(", ")),
-                );
-            }
-            Some(other) => {
-                app.push_note(
-                    "!",
-                    C_AMBER,
-                    format!("unknown option `{other}` (+subagent | -subagent | save)"),
-                );
-            }
-        },
+        "/tools" => handle_tools_slash(&args[1..], agent, app)?,
         "/model" => handle_model_slash(&args[1..], agent, app).await?,
         "/new" => {
             let sdir = new_session_dir(&agent.home)?;
-            let fresh = Agent::open(agent.home.clone(), sdir, agent.cfg.clone())?;
+            let mut fresh = Agent::open(agent.home.clone(), sdir, agent.cfg.clone())?;
+            fresh.set_trusted(trusted);
             *agent = fresh;
             app.blocks.clear();
             app.scroll_from_bottom = 0;
@@ -1449,7 +1645,7 @@ async fn handle_slash(
         }
         _ => {
             let skill_name = head.trim_start_matches('/');
-            let skills = discover_skills(&agent.home, &agent.cfg.workdir, trusted);
+            let skills = effective_skills(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
             if let Some(skill) = skills.iter().find(|s| s.name == skill_name) {
                 let rest = cmd.strip_prefix(head).unwrap_or("").trim();
                 let expanded = load_skill_prompt(skill, rest)?;
@@ -1465,6 +1661,551 @@ async fn handle_slash(
         }
     }
     Ok(SlashOutcome::Handled)
+}
+
+fn handle_tools_slash(args: &[&str], agent: &mut Agent, app: &mut App) -> Result<()> {
+    let save = args.contains(&"--save") || args.contains(&"save");
+    let pos: Vec<&str> = args.iter().copied().filter(|a| *a != "--save").collect();
+
+    if pos.is_empty() {
+        let effective = agent.effective_tools_for_session();
+        let mut rows = vec![Line::from(vec![
+            Span::raw("  "),
+            Span::styled("on   ", Style::default().fg(C_SAGE)),
+            Span::styled(
+                format!("{:<12}", "bash"),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Core execution tool (always enabled)",
+                Style::default().fg(C_MUTED),
+            ),
+        ])];
+        for (tool, desc) in OPTIONAL_TOOLS {
+            let on = effective.iter().any(|t| t == tool);
+            rows.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    if on { "on   " } else { "off  " },
+                    Style::default().fg(if on { C_SAGE } else { C_FAINT }),
+                ),
+                Span::styled(
+                    format!("{tool:<12}"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*desc, Style::default().fg(C_MUTED)),
+            ]));
+        }
+        rows.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "toggle: /tools enable|disable <tool> [--save]",
+                Style::default().fg(C_FAINT),
+            ),
+        ]));
+        app.blocks.push(Block::Plain(rows));
+        app.scroll_from_bottom = 0;
+        return Ok(());
+    }
+
+    match pos.as_slice() {
+        ["save"] => {
+            let mut global = Config::load_global(&agent.home)?;
+            global.tools = agent.cfg.tools.clone();
+            global.save_global(&agent.home)?;
+            app.push_note(
+                "✓",
+                C_SAGE,
+                format!("saved default tools ({})", global.tools.join(", ")),
+            );
+        }
+        ["enable", _] | ["+subagent"]
+            if matches!(pos[0], "+subagent") || is_optional_tool(pos[1]) =>
+        {
+            let target = if pos[0] == "+subagent" {
+                "subagent"
+            } else {
+                pos[1]
+            };
+            agent.cfg.enable_tool(target);
+            agent.load_prompt();
+            agent.save_config()?;
+            if save {
+                let mut global = Config::load_global(&agent.home)?;
+                global.enable_tool(target);
+                global.save_global(&agent.home)?;
+            }
+            app.push_note(
+                "✓",
+                C_SAGE,
+                format!("enabled {target}{}", if save { " · saved" } else { "" }),
+            );
+        }
+        ["subagent"] => {
+            agent.cfg.enable_tool("subagent");
+            agent.load_prompt();
+            agent.save_config()?;
+            if save {
+                let mut global = Config::load_global(&agent.home)?;
+                global.enable_tool("subagent");
+                global.save_global(&agent.home)?;
+            }
+            app.push_note("✓", C_SAGE, "enabled subagent");
+        }
+        ["disable", _] | ["-subagent"]
+            if matches!(pos[0], "-subagent") || is_optional_tool(pos[1]) =>
+        {
+            let target = if pos[0] == "-subagent" {
+                "subagent"
+            } else {
+                pos[1]
+            };
+            agent.cfg.disable_tool(target);
+            agent.load_prompt();
+            agent.save_config()?;
+            if save {
+                let mut global = Config::load_global(&agent.home)?;
+                global.disable_tool(target);
+                global.save_global(&agent.home)?;
+            }
+            app.push_note(
+                "✓",
+                C_SAGE,
+                format!("disabled {target}{}", if save { " · saved" } else { "" }),
+            );
+        }
+        ["disable", "bash"] => {
+            app.push_note(
+                "!",
+                C_AMBER,
+                "bash is the core execution tool and cannot be disabled",
+            );
+        }
+        _ => {
+            app.push_note(
+                "!",
+                C_AMBER,
+                "usage: /tools [enable|disable subagent | save] [--save]",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_plugins_slash(
+    args: &[&str],
+    agent: &mut Agent,
+    trusted: bool,
+    app: &mut App,
+) -> Result<()> {
+    let save = args.contains(&"--save");
+    let pos: Vec<&str> = args.iter().copied().filter(|a| *a != "--save").collect();
+
+    if pos.is_empty() || pos == ["list"] {
+        let plugins = discover_plugins(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
+        if plugins.is_empty() {
+            app.push_note(
+                "·",
+                C_MUTED,
+                "no plugins found (create one with `neo plugins init <name>`)",
+            );
+            return Ok(());
+        }
+        let mut rows: Vec<Line<'static>> = plugins
+            .into_iter()
+            .map(|p| {
+                let (state_lbl, state_col) = if p.load_error.is_some() {
+                    ("err  ", C_CORAL)
+                } else if p.enabled {
+                    ("on   ", C_SAGE)
+                } else {
+                    ("off  ", C_FAINT)
+                };
+                let caps = p.capabilities_summary();
+                let desc = p
+                    .load_error
+                    .as_deref()
+                    .or(p.manifest.description.as_deref())
+                    .unwrap_or("");
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(state_lbl, Style::default().fg(state_col)),
+                    Span::styled(
+                        format!("{:<18}", p.name),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{:<8}", p.scope), Style::default().fg(C_FAINT)),
+                    Span::styled(format!("({caps})  "), Style::default().fg(C_ACCENT)),
+                    Span::styled(one_line(desc, 48), Style::default().fg(C_MUTED)),
+                ])
+            })
+            .collect();
+        rows.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "toggle: /plugins enable|disable <name> [--save]",
+                Style::default().fg(C_FAINT),
+            ),
+        ]));
+        app.blocks.push(Block::Plain(rows));
+        app.scroll_from_bottom = 0;
+        return Ok(());
+    }
+
+    match pos.as_slice() {
+        ["enable", name] => {
+            agent.cfg.enable_plugin(name);
+            agent.load_prompt();
+            agent.save_config()?;
+            if save {
+                let mut global = Config::load_global(&agent.home)?;
+                global.enable_plugin(name);
+                global.save_global(&agent.home)?;
+            }
+            app.push_note(
+                "✓",
+                C_SAGE,
+                format!(
+                    "enabled plugin `{name}`{}",
+                    if save { " · saved" } else { "" }
+                ),
+            );
+        }
+        ["disable", name] => {
+            agent.cfg.disable_plugin(name);
+            agent.load_prompt();
+            agent.save_config()?;
+            if save {
+                let mut global = Config::load_global(&agent.home)?;
+                global.disable_plugin(name);
+                global.save_global(&agent.home)?;
+            }
+            app.push_note(
+                "✓",
+                C_SAGE,
+                format!(
+                    "disabled plugin `{name}`{}",
+                    if save { " · saved" } else { "" }
+                ),
+            );
+        }
+        ["info", name] => {
+            let plugins = discover_plugins(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
+            if let Some(p) = plugins.into_iter().find(|p| p.name == *name) {
+                let rows = vec![
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            p.name.clone(),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                " · {} · {} · {}",
+                                if p.enabled { "enabled" } else { "disabled" },
+                                p.scope,
+                                p.capabilities_summary()
+                            ),
+                            Style::default().fg(C_MUTED),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(p.dir.display().to_string(), Style::default().fg(C_FAINT)),
+                    ]),
+                ];
+                app.blocks.push(Block::Plain(rows));
+                app.scroll_from_bottom = 0;
+            } else {
+                app.push_note("!", C_AMBER, format!("plugin `{name}` not found"));
+            }
+        }
+        _ => {
+            app.push_note(
+                "!",
+                C_AMBER,
+                "usage: /plugins [list | enable <name> | disable <name> | info <name>] [--save]",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_prompt_slash(cmd: &str, agent: &mut Agent, app: &mut App) -> Result<()> {
+    let rest = cmd.strip_prefix("/prompt").unwrap_or("").trim();
+    if rest.is_empty() || rest == "show" {
+        let words = agent.prompt.split_whitespace().count();
+        let chars = agent.prompt.chars().count();
+        let mut rows = vec![Line::from(vec![
+            Span::raw("  "),
+            Span::styled("source ", Style::default().fg(C_FAINT)),
+            Span::styled(
+                agent.prompt_source.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · {words} words ({chars} chars)"),
+                Style::default().fg(C_MUTED),
+            ),
+        ])];
+        for line in agent.prompt.lines().take(12) {
+            rows.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("│ ", Style::default().fg(C_FAINT)),
+                Span::styled(line.to_string(), Style::default().fg(C_MUTED)),
+            ]));
+        }
+        if agent.prompt.lines().count() > 12 {
+            rows.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "  ... (run `neo prompt` for full text)",
+                    Style::default().fg(C_FAINT),
+                ),
+            ]));
+        }
+        rows.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "customize: /prompt set <text> | append <text> | file <path> | reset [--save]",
+                Style::default().fg(C_FAINT),
+            ),
+        ]));
+        app.blocks.push(Block::Plain(rows));
+        app.scroll_from_bottom = 0;
+        return Ok(());
+    }
+
+    let (save, cleaned) = if let Some(s) = rest.strip_suffix(" --save") {
+        (true, s.trim())
+    } else if let Some(s) = rest.strip_prefix("--save ") {
+        (true, s.trim())
+    } else {
+        (false, rest)
+    };
+
+    if cleaned == "reset" {
+        agent.cfg.system_prompt = None;
+        agent.cfg.system_prompt_file = None;
+        agent.cfg.system_prompt_append = None;
+        agent.rewrite_session_prompt()?;
+        agent.save_config()?;
+        if save {
+            let mut global = Config::load_global(&agent.home)?;
+            global.system_prompt = None;
+            global.system_prompt_file = None;
+            global.system_prompt_append = None;
+            global.save_global(&agent.home)?;
+        }
+        app.push_note(
+            "✓",
+            C_SAGE,
+            format!(
+                "system prompt reset ({}){}",
+                agent.prompt_source,
+                if save { " · saved" } else { "" }
+            ),
+        );
+        return Ok(());
+    }
+
+    if let Some(text) = cleaned.strip_prefix("set ") {
+        let text = text.trim();
+        if text.is_empty() {
+            app.push_note("!", C_AMBER, "usage: /prompt set <text> [--save]");
+            return Ok(());
+        }
+        agent.cfg.system_prompt = Some(text.to_string());
+        agent.cfg.system_prompt_file = None;
+        agent.rewrite_session_prompt()?;
+        agent.save_config()?;
+        if save {
+            let mut global = Config::load_global(&agent.home)?;
+            global.system_prompt = Some(text.to_string());
+            global.system_prompt_file = None;
+            global.save_global(&agent.home)?;
+        }
+        app.push_note(
+            "✓",
+            C_SAGE,
+            format!(
+                "custom system prompt applied{}",
+                if save { " · saved" } else { "" }
+            ),
+        );
+        return Ok(());
+    }
+
+    if let Some(text) = cleaned.strip_prefix("append ") {
+        let text = text.trim();
+        if text.is_empty() {
+            app.push_note("!", C_AMBER, "usage: /prompt append <text> [--save]");
+            return Ok(());
+        }
+        agent.cfg.system_prompt_append = Some(text.to_string());
+        agent.load_prompt();
+        agent.save_config()?;
+        if save {
+            let mut global = Config::load_global(&agent.home)?;
+            global.system_prompt_append = Some(text.to_string());
+            global.save_global(&agent.home)?;
+        }
+        app.push_note(
+            "✓",
+            C_SAGE,
+            format!(
+                "appended to system prompt{}",
+                if save { " · saved" } else { "" }
+            ),
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = cleaned.strip_prefix("file ") {
+        let path = path.trim();
+        if path.is_empty() {
+            app.push_note("!", C_AMBER, "usage: /prompt file <path> [--save]");
+            return Ok(());
+        }
+        let pb = std::path::PathBuf::from(path);
+        let prev_file = agent.cfg.system_prompt_file.clone();
+        let prev_inline = agent.cfg.system_prompt.clone();
+        agent.cfg.system_prompt_file = Some(pb.clone());
+        agent.cfg.system_prompt = None;
+        if let Err(err) = agent.rewrite_session_prompt() {
+            agent.cfg.system_prompt_file = prev_file;
+            agent.cfg.system_prompt = prev_inline;
+            app.push_note("✗", C_CORAL, err.to_string());
+            return Ok(());
+        }
+        agent.save_config()?;
+        if save {
+            let mut global = Config::load_global(&agent.home)?;
+            global.system_prompt_file = Some(pb);
+            global.system_prompt = None;
+            global.save_global(&agent.home)?;
+        }
+        app.push_note(
+            "✓",
+            C_SAGE,
+            format!(
+                "loaded system prompt from {path}{}",
+                if save { " · saved" } else { "" }
+            ),
+        );
+        return Ok(());
+    }
+
+    app.push_note(
+        "!",
+        C_AMBER,
+        "usage: /prompt [show | set <text> | append <text> | file <path> | reset] [--save]",
+    );
+    Ok(())
+}
+
+fn slash_ghost_suffix(input: &str, candidates: &[String]) -> Option<String> {
+    if !input.starts_with('/') || input.len() < 2 || input.contains(char::is_whitespace) {
+        return None;
+    }
+    let m = candidates
+        .iter()
+        .find(|c| c.starts_with(input) && c.len() > input.len())?;
+    Some(m[input.len()..].to_string())
+}
+
+fn complete_slash_input(input: &str, candidates: &[String]) -> Option<String> {
+    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+        return None;
+    }
+    let matches: Vec<&String> = candidates.iter().filter(|c| c.starts_with(input)).collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].clone());
+    }
+    // Longest common prefix; if already at prefix, pick first match.
+    let first = matches[0].as_bytes();
+    let mut prefix_len = first.len();
+    for m in &matches[1..] {
+        let b = m.as_bytes();
+        let common = first
+            .iter()
+            .zip(b.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        prefix_len = prefix_len.min(common);
+    }
+    let prefix = std::str::from_utf8(&first[..prefix_len]).unwrap_or(matches[0]);
+    if prefix.len() > input.len() {
+        Some(prefix.to_string())
+    } else {
+        Some(matches[0].clone())
+    }
+}
+
+fn hydrate_blocks_from_items(items: &[serde_json::Value]) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for item in items {
+        let role = item.get("role").and_then(|v| v.as_str());
+        match role {
+            Some("user") => {
+                let raw = extract_item_text(item);
+                let clean = strip_context_tag(&raw).trim().to_string();
+                if !clean.is_empty() && !clean.starts_with("[harness]") {
+                    blocks.push(Block::User(clean));
+                }
+            }
+            Some("assistant") => {
+                let raw = extract_item_text(item);
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    blocks.push(Block::Assistant(trimmed.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn extract_item_text(item: &serde_json::Value) -> String {
+    match item.get("content") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for part in arr {
+                let kind = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(kind, "input_text" | "output_text" | "text")
+                    && let Some(t) = part.get("text").and_then(|v| v.as_str())
+                {
+                    out.push(t);
+                }
+            }
+            out.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn strip_context_tag(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix("<context>")
+        && let Some(end) = rest.find("</context>")
+    {
+        return rest[end + "</context>".len()..].trim_start();
+    }
+    text
 }
 
 async fn handle_model_slash(args: &[&str], agent: &mut Agent, app: &mut App) -> Result<()> {
@@ -1764,5 +2505,51 @@ mod tests {
         assert_eq!(fmt_k(850), "850");
         assert_eq!(fmt_k(14_200), "14.2k");
         assert_eq!(fmt_k(400_000), "400k");
+    }
+
+    #[test]
+    fn slash_completion_and_ghost_hint_work() {
+        let candidates: Vec<String> = vec![
+            "/model".into(),
+            "/prompt".into(),
+            "/plugins".into(),
+            "/review".into(),
+        ];
+        assert_eq!(
+            slash_ghost_suffix("/pl", &candidates).as_deref(),
+            Some("ugins")
+        );
+        assert_eq!(
+            complete_slash_input("/pl", &candidates).as_deref(),
+            Some("/plugins")
+        );
+        assert_eq!(
+            complete_slash_input("/pr", &candidates).as_deref(),
+            Some("/prompt")
+        );
+        assert_eq!(slash_ghost_suffix("/plugins ", &candidates), None);
+    }
+
+    #[test]
+    fn hydrate_resumed_blocks_strips_context_and_harness_notes() {
+        let items = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": "<context>\n<environment>\ncwd: /tmp\n</environment>\n</context>\n\nfix the bug"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Fixed in main.rs." }]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": "[harness] turn 1 | context 100 tokens"
+            }),
+        ];
+        let blocks = hydrate_blocks_from_items(&items);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], Block::User(s) if s == "fix the bug"));
+        assert!(matches!(&blocks[1], Block::Assistant(s) if s == "Fixed in main.rs."));
     }
 }

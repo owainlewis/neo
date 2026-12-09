@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,8 +13,14 @@ use crate::{NeoError, Result};
 const MCP_PROTOCOL: &str = "2025-06-18";
 
 pub async fn list_tools(cfg: &Config, server_name: &str) -> Result<String> {
-    let spec = cfg
-        .mcp_servers
+    list_tools_from(&cfg.mcp_servers, server_name).await
+}
+
+pub async fn list_tools_from(
+    servers: &BTreeMap<String, McpServerConfig>,
+    server_name: &str,
+) -> Result<String> {
+    let spec = servers
         .get(server_name)
         .ok_or_else(|| NeoError::Message(format!("unknown MCP server `{server_name}`")))?;
     let resp = rpc_call(spec, "tools/list", json!({})).await?;
@@ -26,8 +33,16 @@ pub async fn call_tool(
     tool: &str,
     arguments: Value,
 ) -> Result<String> {
-    let spec = cfg
-        .mcp_servers
+    call_tool_from(&cfg.mcp_servers, server_name, tool, arguments).await
+}
+
+pub async fn call_tool_from(
+    servers: &BTreeMap<String, McpServerConfig>,
+    server_name: &str,
+    tool: &str,
+    arguments: Value,
+) -> Result<String> {
+    let spec = servers
         .get(server_name)
         .ok_or_else(|| NeoError::Message(format!("unknown MCP server `{server_name}`")))?;
     let resp = rpc_call(
