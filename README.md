@@ -45,6 +45,7 @@ neo                                 # Launch transparent-background TUI in curre
 neo -c                              # Resume the latest session in this directory
 neo sessions                        # List recent sessions in this directory
 neo -p "fix the failing test"       # Headless run
+neo -p "run tests" --json --trust   # Headless NDJSON stream + trust ephemeral workspace
 
 neo model                           # Show active model, provider, auth, and known models
 neo model --list                    # Query available models from the active provider

@@ -2,9 +2,11 @@
 
 Neo keeps its default surface minimal and lets you shape the prompt, tools, plugins, skills, MCP servers, and hooks explicitly.
 
-## 1. System Prompt
+## 1. System Prompt & Project Instructions (`AGENTS.md`)
 
 Neo ships with a ~180-word runtime prompt ([src/prompt.md](../src/prompt.md)) that describes the loop, tools, editable `transcript.json`, `neo view`, and per-turn meter without dictating workflow.
+
+For project-level instructions, `AGENTS.md` in the current folder root is the canonical file (loaded when the directory is trusted or `--trust` is passed). You can point Neo at a different file via `agents_file` in `~/.neo/config.json` or `--agents-file <path>` (set `""` to disable project instructions). Global user instructions live in `~/.neo/AGENTS.md`.
 
 ### Precedence
 
@@ -170,6 +172,7 @@ Set `pre_bash_hook` in `~/.neo/config.json` (or a plugin) to an executable path.
   "system_prompt": null,
   "system_prompt_file": null,
   "system_prompt_append": null,
+  "agents_file": "AGENTS.md",
   "max_subagent_depth": 2,
   "allow_env": [],
   "pre_bash_hook": null,
