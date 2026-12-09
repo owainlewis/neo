@@ -23,7 +23,7 @@ On session start (and whenever `/prompt`, `/plugins`, or `/tools` changes live):
 2. Enabled plugins are discovered from `~/.neo/plugins/` and, only if the workspace is trusted, `<workdir>/.neo/plugins/`. Plugins listed in `disabled_plugins` or with invalid manifests are excluded.
 3. Effective tools merge `cfg.tools` (`bash` always first) with optional tools requested by enabled plugins, bounded by `max_subagent_depth`.
 4. `system_prompt_append` and enabled plugin prompt snippets are appended, and `{tools_line}`, `{transcript_path}`, `{neo_bin}` are expanded.
-5. On the first user turn, `<context>` injects environment metadata, user `~/.neo/AGENTS.md`, trusted repo `AGENTS.md`/`CLAUDE.md`, effective skills (plugin, user, trusted project), and effective MCP server names.
+5. On the first user turn, `<context>` injects environment metadata, user `~/.neo/AGENTS.md`, the trusted workspace instructions file (`agents_file`, default `AGENTS.md` in workdir root), effective skills (plugin, user, trusted project), and effective MCP server names.
 
 ## Disk Layout
 
@@ -54,6 +54,6 @@ On session start (and whenever `/prompt`, `/plugins`, or `/tools` changes live):
 ## Security Boundaries
 
 - **Environment scrubbing:** `bash` strips env vars matching `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*CREDENTIAL*`, `*PRIVATE*`, and `*AUTH*` unless explicitly listed in `allow_env`, and runs non-login `bash -c` so login profiles cannot silently re-export secrets.
-- **Folder trust:** Project `AGENTS.md`, `CLAUDE.md`, `.neo/skills`, and `.neo/plugins` are never loaded until the directory is recorded in `~/.neo/trusted.json`.
+- **Folder trust:** Project instructions (`AGENTS.md` by default, configurable via `agents_file`), `.neo/skills`, and `.neo/plugins` are never loaded until the directory is recorded in `~/.neo/trusted.json` or explicitly trusted for one run with `--trust`. Relative `agents_file` symlinks escaping the workspace are rejected.
 - **Plugin path containment:** Relative paths inside `plugin.json` (`prompt`, `skills_dir`, `pre_bash_hook`) are canonicalized and rejected if they traverse or symlink outside the plugin directory.
 - **OS write sandbox:** `--sandbox` restricts writes to the workdir, session dir, and session-local `TMPDIR` using `sandbox-exec` (macOS) or `bwrap` (Linux).

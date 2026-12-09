@@ -17,7 +17,7 @@ use neo::plugins::{
 use neo::providers::{KNOWN_MODELS, fetch_remote_models};
 use neo::session::{
     Config, collect_session_metas, create_worktree, default_neo_bin, find_latest_session,
-    is_trusted_dir, new_session_dir, queue_image_view, render_system_prompt,
+    is_trusted_dir, new_session_dir, queue_image_view, render_system_prompt, resolve_agents_file,
     resolve_base_system_prompt, trust_dir, write_atomic,
 };
 use neo::{DEFAULT_PROMPT, NeoError, Result, VERSION};
@@ -91,6 +91,10 @@ struct Cli {
     /// Append instructions to the active system prompt
     #[arg(long = "append-system-prompt")]
     append_system_prompt: Option<String>,
+
+    /// Project instructions file relative to workdir root or absolute path (default: AGENTS.md)
+    #[arg(long = "agents-file")]
+    agents_file: Option<String>,
 
     /// Enable a plugin for this run (overrides disabled_plugins)
     #[arg(long = "enable-plugin")]
@@ -463,6 +467,9 @@ async fn run() -> Result<()> {
     if let Some(append) = cli.append_system_prompt {
         cfg.system_prompt_append = Some(append);
     }
+    if let Some(af) = cli.agents_file {
+        cfg.agents_file = af;
+    }
     for name in cli.enable_plugin {
         cfg.enable_plugin(&name);
     }
@@ -484,7 +491,7 @@ async fn run() -> Result<()> {
     let trusted = if cli.trust {
         true
     } else {
-        resolve_trust(&home, &workdir, cli.prompt.is_none())?
+        resolve_trust(&home, &workdir, &cfg.agents_file, cli.prompt.is_none())?
     };
     let mut agent = Agent::open(home, session_dir, cfg)?;
     agent.set_trusted(trusted);
@@ -1163,6 +1170,14 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
         Ok((_, src)) => println!("  prompt:   {src}"),
         Err(e) => println!("  prompt:   ERROR ({e})"),
     }
+    let agents_status = if cfg.agents_file.trim().is_empty() {
+        "disabled".to_string()
+    } else if let Some(p) = resolve_agents_file(cwd, &cfg.agents_file) {
+        format!("{} (found)", p.display())
+    } else {
+        format!("{} (not present)", cfg.agents_file)
+    };
+    println!("  agents:   {agents_status}");
 
     let plugins = discover_plugins(home, cwd, trusted, &cfg);
     let enabled_plugins: Vec<_> = plugins
@@ -1253,20 +1268,25 @@ async fn handle_login(
 fn resolve_trust(
     home: &std::path::Path,
     workdir: &std::path::Path,
+    agents_file: &str,
     interactive: bool,
 ) -> Result<bool> {
     if is_trusted_dir(home, workdir) {
         return Ok(true);
     }
-    let has_repo_context = workdir.join("AGENTS.md").is_file()
-        || workdir.join("CLAUDE.md").is_file()
+    let has_repo_context = resolve_agents_file(workdir, agents_file).is_some()
         || workdir.join(".neo").join("skills").is_dir()
         || workdir.join(".neo").join("plugins").is_dir();
     if !has_repo_context || !interactive || !io::stdin().is_terminal() {
         return Ok(false);
     }
+    let agents_label = if agents_file.trim().is_empty() {
+        "AGENTS.md"
+    } else {
+        agents_file.trim()
+    };
     eprint!(
-        "Trust {} to load its AGENTS.md, .neo/skills, and .neo/plugins? [y/N]: ",
+        "Trust {} to load its {agents_label}, .neo/skills, and .neo/plugins? [y/N]: ",
         workdir.display()
     );
     io::stderr().flush()?;

@@ -2011,3 +2011,46 @@ async fn headless_json_streams_ndjson_events_usage_cost_and_ephemeral_trust() {
     assert!(req3_str.contains("stdin prompt check"));
     assert!(!req3_str.contains("REPO_RULE_SENTINEL_42"));
 }
+
+#[test]
+fn canonical_agents_file_default_configurable_and_symlink_safe() {
+    use neo::session::{build_context_block_with_skills, resolve_agents_file};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+
+    // CLAUDE.md alone is NOT loaded by default; AGENTS.md is canonical.
+    fs::write(repo.join("CLAUDE.md"), "LEGACY_CLAUDE_RULE").unwrap();
+    assert!(resolve_agents_file(&repo, "AGENTS.md").is_none());
+    let ctx_no_agents =
+        build_context_block_with_skills(&home, &repo, true, "AGENTS.md", &[], &[], "neo");
+    assert!(!ctx_no_agents.contains("LEGACY_CLAUDE_RULE"));
+
+    // Default AGENTS.md in workdir root loads when present and trusted.
+    fs::write(repo.join("AGENTS.md"), "CANONICAL_AGENTS_RULE").unwrap();
+    let ctx_default =
+        build_context_block_with_skills(&home, &repo, true, "AGENTS.md", &[], &[], "neo");
+    assert!(ctx_default.contains("CANONICAL_AGENTS_RULE"));
+
+    // Custom relative agents_file loads cleanly; empty string disables loading.
+    fs::write(repo.join("docs/TEAM_AGENTS.md"), "CUSTOM_TEAM_RULE").unwrap();
+    let ctx_custom =
+        build_context_block_with_skills(&home, &repo, true, "docs/TEAM_AGENTS.md", &[], &[], "neo");
+    assert!(ctx_custom.contains("CUSTOM_TEAM_RULE"));
+    assert!(!ctx_custom.contains("CANONICAL_AGENTS_RULE"));
+
+    let ctx_disabled = build_context_block_with_skills(&home, &repo, true, "", &[], &[], "neo");
+    assert!(!ctx_disabled.contains("CANONICAL_AGENTS_RULE"));
+
+    // Parent traversal and symlink escaping workdir are rejected.
+    fs::write(tmp.path().join("outside.md"), "OUTSIDE_SECRET").unwrap();
+    assert!(resolve_agents_file(&repo, "../outside.md").is_none());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path().join("outside.md"), repo.join("escape.md")).unwrap();
+        assert!(resolve_agents_file(&repo, "escape.md").is_none());
+    }
+}

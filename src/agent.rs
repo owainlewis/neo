@@ -486,6 +486,7 @@ impl Agent {
                 &self.home,
                 &self.cfg.workdir,
                 trusted_dir,
+                &self.cfg.agents_file,
                 &skills,
                 &mcp_names,
                 &self.neo_bin,

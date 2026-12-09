@@ -26,6 +26,8 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+pub const DEFAULT_AGENTS_FILE: &str = "AGENTS.md";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -50,6 +52,7 @@ pub struct Config {
     pub system_prompt: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
     pub system_prompt_append: Option<String>,
+    pub agents_file: String,
     pub max_subagent_depth: u8,
     pub allow_env: Vec<String>,
     pub pre_bash_hook: Option<String>,
@@ -80,6 +83,7 @@ impl Default for Config {
             system_prompt: None,
             system_prompt_file: None,
             system_prompt_append: None,
+            agents_file: DEFAULT_AGENTS_FILE.to_string(),
             max_subagent_depth: 2,
             allow_env: Vec::new(),
             pre_bash_hook: None,
@@ -362,6 +366,35 @@ pub fn trust_dir(home: &Path, dir: &Path) -> Result<()> {
     )
 }
 
+pub fn resolve_agents_file(workdir: &Path, configured: &str) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if trimmed.starts_with("~/") || rel.is_absolute() {
+        let p = expand_tilde_or_relative(rel, workdir);
+        return p.is_file().then_some(p);
+    }
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return None;
+        }
+    }
+    let joined = workdir.join(rel);
+    if !joined.is_file() {
+        return None;
+    }
+    let canon_work = fs::canonicalize(workdir).ok()?;
+    let canon_file = fs::canonicalize(&joined).ok()?;
+    canon_file.starts_with(&canon_work).then_some(joined)
+}
+
 pub fn build_context_block(
     home: &Path,
     workdir: &Path,
@@ -370,13 +403,22 @@ pub fn build_context_block(
     neo_bin: &str,
 ) -> String {
     let skills = discover_skills(home, workdir, trusted);
-    build_context_block_with_skills(home, workdir, trusted, &skills, mcp_names, neo_bin)
+    build_context_block_with_skills(
+        home,
+        workdir,
+        trusted,
+        DEFAULT_AGENTS_FILE,
+        &skills,
+        mcp_names,
+        neo_bin,
+    )
 }
 
 pub fn build_context_block_with_skills(
     home: &Path,
     workdir: &Path,
     trusted: bool,
+    agents_file: &str,
     skills: &[SkillEntry],
     mcp_names: &[String],
     neo_bin: &str,
@@ -414,20 +456,16 @@ pub fn build_context_block_with_skills(
         ));
     }
 
-    if trusted {
-        for name in ["AGENTS.md", "CLAUDE.md"] {
-            let p = workdir.join(name);
-            if let Ok(text) = fs::read_to_string(&p)
-                && !text.trim().is_empty()
-            {
-                parts.push(format!(
-                    "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                    p.display(),
-                    truncate_str(text.trim(), 20_000)
-                ));
-                break;
-            }
-        }
+    if trusted
+        && let Some(p) = resolve_agents_file(workdir, agents_file)
+        && let Ok(text) = fs::read_to_string(&p)
+        && !text.trim().is_empty()
+    {
+        parts.push(format!(
+            "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+            p.display(),
+            truncate_str(text.trim(), 20_000)
+        ));
     }
 
     if !skills.is_empty() {
