@@ -26,6 +26,12 @@ curl -fsSL https://raw.githubusercontent.com/owainlewis/neo/main/install.sh | ba
 
 Options: `--version <tag>` and `--bin-dir <dir>` (default `~/.local/bin`).
 
+### Homebrew (macOS and Linux)
+
+```sh
+brew install --cask owainlewis/tap/neo
+```
+
 ### From source
 
 ```sh
