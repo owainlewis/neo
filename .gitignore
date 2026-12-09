@@ -1,4 +1,5 @@
 .env
+/target/
 /bin/
 /dist/
 /.agent/
@@ -7,3 +8,4 @@
 /.codex-worktrees/
 /.neo/events.jsonl
 /.neo/eval-results/
+/.factory-worktrees/

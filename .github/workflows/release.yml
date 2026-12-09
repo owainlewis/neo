@@ -4,35 +4,122 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version label (e.g. v3.0.0-alpha.1); workflow_dispatch does not publish a GitHub Release"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and publish release
-    runs-on: ubuntu-latest
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            cross: false
+          - os: macos-14
+            target: x86_64-apple-darwin
+            cross: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          targets: ${{ matrix.target }}
 
-      - name: Test
-        run: go test ./...
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            ver="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            ver="${{ inputs.version }}"
+          else
+            ver="v$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+      - name: Build and package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          version="${{ steps.meta.outputs.version }}"
+          cargo build --release --locked --target "$target"
+          mkdir -p dist
+          cp "target/${target}/release/neo" dist/neo
+          strip dist/neo
+          if [[ "$target" == *-apple-darwin ]]; then
+            codesign --force --sign - dist/neo
+          fi
+          if [ "${{ matrix.cross }}" = "false" ]; then
+            ./dist/neo version
+          fi
+          bytes=$(wc -c < dist/neo | tr -d '[:space:]')
+          max=$((10 * 1024 * 1024))
+          echo "stripped_binary_bytes=${bytes} budget=${max}"
+          test "$bytes" -le "$max"
+          archive="neo-${version}-${target}.tar.gz"
+          tar -C dist -czf "dist/${archive}" neo
+          rm -f dist/neo
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
         with:
-          distribution: goreleaser
-          version: "~> v2"
-          args: release --clean
+          name: neo-${{ matrix.target }}
+          path: dist/neo-*.tar.gz
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: neo-*
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum neo-*.tar.gz | sort -k2 > checksums.txt
+          cat checksums.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            dist/neo-*.tar.gz \
+            dist/checksums.txt \
+            --title "Neo ${{ github.ref_name }}" \
+            --generate-notes

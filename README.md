@@ -1,107 +1,143 @@
-<div align="center">
-
-**Fast · Workflow-first · Open source**
-
 # Neo
 
-### Built for real engineering.
+A minimal, fast coding agent written in Rust.
 
-Neo turns complex repository work into a visible workflow. Keep the plan,
-tools, tests, reviews, and delivery moving in one terminal.
+Neo gives frontier models a sharp ~180-word runtime prompt you can customize, one default `bash` tool, editable native context (`transcript.json`), and modular opt-in tools and plugins you can enable or disable at will.
 
-[![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/) [![GitHub release](https://img.shields.io/github/v/release/owainlewis/neo?style=flat-square&color=0A84FF)](https://github.com/owainlewis/neo/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)](LICENSE)
+## Vision
 
-[Quick start](#quick-start) · [Documentation](website/src/content/docs/docs/quick-start.md) · [Releases](https://github.com/owainlewis/neo/releases)
+Most coding agents accumulate dozens of overlapping tools, hidden compaction pipelines, and heavyweight JavaScript runtimes. Neo takes the opposite bet:
 
-</div>
+- **Fast and compact:** Single Rust binary (`#![forbid(unsafe_code)]`), under 10 MB stripped, under 10 ms startup, zero daemon or Node runtime.
+- **Customizable system prompt:** Ships with a ~180-word purely descriptive prompt (`src/prompt.md`) you can override or extend globally (`~/.neo/prompt.md`), per run (`--system-prompt`, `--system-prompt-file`, `--append-system-prompt`), or live in the TUI (`/prompt`).
+- **Minimalist tools:** `bash` is the sole default tool. Optional built-in tools like `subagent` stay off until you enable them (`neo tools enable subagent` or `/tools enable subagent`).
+- **Modular plugins:** Drop plain-directory plugins in `~/.neo/plugins/<name>/` or trusted `.neo/plugins/<name>/` to bundle skills, lazy MCP servers, prompt snippets, hooks, or opt-in tools. Toggle any plugin on or off with `neo plugins` or `/plugins` with zero VM overhead.
+- **Model-owned context:** `transcript.json` is written in provider-native JSON after every turn. Edits are adopted automatically; API rejections roll back to `transcript.last_good.json` with the error shown.
+- **Boundary-first safety:** Secret env vars (`*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*CREDENTIAL*`, `*PRIVATE*`, `*AUTH*`) scrubbed from `bash` by default, folder trust before loading repo `AGENTS.md`, skills, or plugins, plus `--sandbox` (`sandbox-exec` / `bwrap`), `--worktree`, and `pre_bash` hooks.
+- **Multi-provider auth:** Official Sign in with ChatGPT (`neo login`) for Plus/Pro subscriptions on `/v1/responses`, plus API keys for OpenAI, Anthropic, Gemini, OpenRouter, and OpenAI-compatible gateways.
 
-<a href="#quick-start">
-  <img src="docs/screenshot.png" alt="Neo running in a terminal">
-</a>
+## Install
 
-## From task to verified change
+### Release installer (macOS and Linux)
 
-Neo works where engineering happens: in your repository, with your project
-instructions, tools, and git history. Give it a real task and follow the work
-from first inspection to tested change.
-
-- **Visible by default.** See the plan, active work, tool activity, tests, and
-  delegated tasks without reading a wall of chat.
-- **One coordinator, focused workers.** Delegate bounded work to subagents and
-  bring their evidence back into one coherent workflow. Independent reads,
-  searches, and inspection subagents can run in parallel.
-- **Your model, your choice.** Use Anthropic, OpenAI, Google Gemini, or
-  OpenRouter, and switch models for the active provider without leaving the terminal.
-- **Sandbox-first execution.** Let the runtime contain tools, and optionally
-  confirm selected interactive tool calls. Steer active work or queue the next
-  instruction at any time.
-- **A small, dependable foundation.** One native Go binary, built-in tools,
-  local sessions, no runtime or plugin stack, and no product telemetry.
-
-## Quick start
-
-### 1. Install Neo
-
-```bash
+```sh
 curl -fsSL https://raw.githubusercontent.com/owainlewis/neo/main/install.sh | bash
 ```
 
-The installer downloads the matching GitHub release and verifies its SHA-256
-checksum before installing it. See the [installation guide](website/src/content/docs/docs/install.md)
-for version pinning and custom install directories.
+Options: `--version <tag>` and `--bin-dir <dir>` (default `~/.local/bin`).
 
-### 2. Connect a model
+### From source
 
-Neo uses Anthropic by default:
-
-```bash
-export ANTHROPIC_API_KEY="sk-ant-..."
+```sh
+just install              # builds release binary and installs to ~/.local/bin/neo
+# or
+cargo install --path .
 ```
 
-Prefer OpenAI, Gemini, or OpenRouter? The
-[provider guide](website/src/content/docs/docs/quick-start.md) covers API keys,
-ChatGPT/Codex subscription login, and the small `neo.yaml` config.
+## Quick Start
 
-### 3. Start in a repository
+```sh
+neo login                           # Sign in with ChatGPT (Plus/Pro)
+neo login anthropic                 # Or save an API key (openai | anthropic | gemini | openrouter)
+neo doctor                          # Verify config, auth, prompt, tools, plugins, and sandbox
 
-```bash
-cd your-project
-neo
+neo                                 # Launch transparent-background TUI in current directory
+neo -c                              # Resume the latest session in this directory
+neo sessions                        # List recent sessions in this directory
+neo -p "fix the failing test"       # Headless run
+
+neo model                           # Show active model, provider, auth, and known models
+neo model --list                    # Query available models from the active provider
+neo model claude-sonnet-5-5         # Set default model and provider in ~/.neo/config.json
+
+neo --sandbox --worktree            # Isolated git worktree + OS write sandbox
+neo stats                           # Token, cache hit rate, and cost summary
+neo acp                             # Expose Neo as an ACP v1 stdio agent
 ```
 
-Then give Neo the outcome and the process you expect:
+## Customizing the System Prompt
 
-```text
-Find the cause of the failing test, plan the fix, implement it, run the
-relevant checks, and review the final diff.
+Neo resolves the system prompt in order: session override (`--system-prompt` / `/prompt set`) > file (`--system-prompt-file` / `system_prompt_file` / `~/.neo/prompt.md`) > built-in `src/prompt.md`, then appends `system_prompt_append` and any enabled plugin prompt snippets.
+
+```sh
+neo prompt                          # Inspect resolved prompt, source, and word count
+neo prompt init                     # Copy default prompt to ~/.neo/prompt.md for editing
+neo prompt reset                    # Clear config prompt overrides
+
+neo --system-prompt-file ./prompt.md
+neo --append-system-prompt "Always run cargo clippy after editing Rust files."
 ```
 
-## Make the workflow yours
+Available template placeholders: `{tools_line}`, `{transcript_path}`, `{neo_bin}`.
 
-Neo follows repository instructions from `AGENTS.md` and reusable skills from
-`.neo/skills/`. Define how your team plans, tests, reviews, and ships once, then
-let every task follow the same process.
+## Tools and Plugins
 
-Neo also ships with focused `/design`, `/plan`, `/build`, and `/review`
-skills. Each is a named prompt shown as the turn label in the UI. Replace one
-by adding a skill with the same name to `.neo/skills/`.
+Keep the model's tool surface lean and opt into capabilities only when you want them:
 
-Continue with the [user guide](website/src/content/docs/docs/quick-start.md),
-or explore the [technical reference](docs/developer/index.md) for configuration,
-sandboxing, tool approvals, sessions, tools, skills, and the CLI.
+```sh
+neo tools                           # List core and optional tools with on/off status
+neo tools enable subagent           # Enable parallel in-process subagents
+neo tools disable subagent          # Return to bash only
 
-## Contributing
+neo plugins init my-kit             # Scaffold ~/.neo/plugins/my-kit/ (plugin.json, prompt.md, skills/)
+neo plugins                         # List discovered plugins, scope, status, and capabilities
+neo plugins disable my-kit          # Disable a plugin without deleting it
+neo plugins enable my-kit           # Re-enable it
+neo plugins info my-kit             # Show manifest details and paths
 
-```bash
-git clone https://github.com/owainlewis/neo.git
-cd neo
-go test ./...
-go run ./cmd/neo
+neo --disable-plugin my-kit         # Disable a plugin for one run
+neo --enable-plugin my-kit          # Enable a plugin for one run
 ```
 
-Start with the [developer documentation](docs/developer/index.md) before
-changing the agent loop, providers, tools, or TUI.
+A plugin is a directory containing `plugin.json`:
 
-## License
+```json
+{
+  "name": "my-kit",
+  "version": "0.1.0",
+  "description": "Team review skills and lazy MCP server",
+  "prompt": "prompt.md",
+  "skills_dir": "skills",
+  "mcp_servers": {
+    "docs": { "command": "npx", "args": ["-y", "my-docs-mcp"] }
+  },
+  "tools": ["subagent"]
+}
+```
 
-[MIT](LICENSE) © Neo Contributors
+Project plugins in `.neo/plugins/` are ignored until you trust the workspace directory.
+
+## Interactive TUI
+
+Neo renders a transparent-background `ratatui` TUI with a `λ` prompt, streaming Markdown, collapsible single-line tool receipts, bracketed paste, multi-line input (`Shift+Enter` or `Alt+Enter`), Tab completion for slash commands and skills, and mid-turn scrolling (`PgUp`/`PgDn`, `Shift+Up/Down`, `Esc` to interrupt or jump to bottom).
+
+Slash commands:
+
+| Command | Action |
+| --- | --- |
+| `/model [num\|name] [--save]` | Switch model or provider live (converts `transcript.json` automatically) |
+| `/prompt [show\|set\|append\|file\|reset] [--save]` | Inspect or customize the system prompt live |
+| `/tools [enable\|disable <tool>\|save]` | Toggle optional tools |
+| `/plugins [enable\|disable\|info <name>] [--save]` | Toggle modular plugins live |
+| `/skills` | List skills from user, trusted project, and enabled plugins (`/<skill> [args]` runs one) |
+| `/effort [low\|medium\|high] [--save]` | Set reasoning effort |
+| `/sandbox [--save]` | Toggle OS write sandbox |
+| `/verbose` | Toggle bash command and output previews |
+| `/sessions` | List recent sessions for this directory |
+| `/context` | Show `transcript.json` path, item count, tokens, and edits |
+| `/stats` | Show full session meter |
+| `/login` | Sign in with ChatGPT |
+| `/new` / `/clear` / `/help` / `/exit` | Session and viewport controls |
+
+## Composable CLI Primitives
+
+- `neo view <image>`: Queue PNG, JPEG, GIF, or WebP images from `bash` for the next turn without adding an image tool schema.
+- `neo mcp servers | tools <server> | call <server> <tool> '<json>'`: Query MCP servers configured in `~/.neo/config.json` or enabled plugins lazily from `bash`.
+- `neo acp`: Run Neo as an ACP v1 JSON-RPC stdio server for editors.
+
+## Documentation
+
+- [MISSION.md](MISSION.md) — product vision, priorities, and non-goals
+- [docs/customization.md](docs/customization.md) — system prompts, plugins, skills, lazy MCP, hooks, and config reference
+- [docs/architecture.md](docs/architecture.md) — module map, runtime loop, session layout, and safety boundaries
+- [AGENTS.md](AGENTS.md) — contributor and coding-agent instructions

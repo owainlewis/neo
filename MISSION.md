@@ -1,62 +1,26 @@
 # Neo Mission
 
-## Purpose
+## Vision
 
-Neo is a fast, workflow-first coding agent for real engineering work. It turns a
-task into a visible sequence of planning, tool use, delegated work, verification,
-and delivery while keeping the developer in control from one terminal.
+Neo is a minimal, fast coding agent written in Rust.
 
-## Priorities
+Frontier models do not need bloated tool suites, opaque compaction pipelines, or heavyweight runtimes. They need a fast execution loop, a sharp system prompt you control, minimalist tools, and clean extension points you can turn on or off without paying tax when you leave them off.
 
-In order:
+## Core Principles
 
-1. A small, dependable core whose behavior is easy to understand and verify.
-2. Clear visibility into what the agent, its tools, and its subagents are doing.
-3. Safe local execution with explicit authority and useful failure messages.
-4. High-quality support for the major model providers without leaking provider
-   details into the core agent loop.
-5. Fast, responsive interaction in both the terminal UI and headless operation.
+In priority order:
 
-## Engineering principles
+1. **Minimal model-facing surface:** `bash` is the sole default tool. Optional tools such as `subagent` are explicitly toggled on or off. Context lives in editable, provider-native `transcript.json` with safe rollback to `transcript.last_good.json`, accompanied by a transparent per-turn token, cost, and elapsed-time meter.
+2. **Customizable system prompt:** The default runtime prompt (`src/prompt.md`) is ~180 words of plain runtime facts with zero workflow lectures. Users can replace or append to it globally (`~/.neo/prompt.md`), in config, per run via CLI flags, or live in the TUI (`/prompt`).
+3. **Modular, zero-VM plugins:** Plugins are plain directories with a `plugin.json` manifest bundling skills, lazy MCP servers, prompt snippets, hooks, or opt-in tool flags. Enabling or disabling a plugin takes effect immediately without embedding a JavaScript/WASM runtime or inflating the default tool schema.
+4. **Native speed and compact codebase:** Single Rust crate (`#![forbid(unsafe_code)]`), no `unwrap`/`expect`/`panic!` outside tests, sub-10 ms startup, stripped release binary under 10 MB, cross-platform on macOS and Linux.
+5. **Boundary-first host safety:** Secret environment variables are scrubbed from `bash` by default, repository `AGENTS.md`, skills, and plugins require explicit folder trust, and `--worktree`, `--sandbox` (`sandbox-exec` / `bwrap`), and bounded `pre_bash` hooks isolate execution without approval-popup fatigue.
+6. **Practical multi-provider auth and composability:** Official OpenAI Sign in with ChatGPT (`neo login`) plus standard API keys for OpenAI, Anthropic, Gemini, OpenRouter, and compatible gateways; composable primitives (`neo view`, `neo mcp`, `neo -p`, `neo acp`, `neo doctor`, `neo stats`).
 
-- Prefer deleting accidental complexity to adding another abstraction.
-- Keep `internal/agent` policy-free and provider-neutral.
-- Keep composition and product policy at the CLI boundary.
-- Preserve one native Go binary with no required server, daemon, plugin runtime,
-  database, or product telemetry.
-- Make state transitions and failures visible rather than silently recovering or
-  discarding work.
-- Keep provider adapters behaviorally consistent while respecting genuine API
-  differences.
-- Require focused tests for changed behavior and keep developer documentation
-  aligned with the implementation.
-- Add extensibility only when it supports a demonstrated workflow.
+## Non-Goals
 
-## Non-goals
-
-- Neo is not a hosted agent platform or remote orchestration service.
-- Neo is not a project-management system, issue tracker, or CI service.
-- Neo does not hide autonomous background work behind an opaque interface.
-- Neo does not introduce a runtime plugin ecosystem when repository instructions,
-  skills, named phases, or built-in interfaces are sufficient.
-- Neo does not optimize hypothetical scale at the expense of local simplicity.
-- Neo does not add provider-specific policy to the core agent loop.
-- Neo does not preserve features whose complexity exceeds their demonstrated value.
-- Neo does not trade reliable behavior for decorative terminal UI complexity.
-
-## Continuous improvement
-
-When reviewing Neo for possible improvement:
-
-1. Read this mission, `AGENTS.md`, and the relevant developer documentation.
-2. Inspect current code, tests, open issues, and recent changes before proposing work.
-3. Prefer a concrete correctness fix or simplification over a speculative feature.
-4. Reuse or refine an existing issue instead of creating a duplicate.
-5. Create at most one bounded task per review, with observable acceptance criteria.
-6. Create no task when there is no worthwhile, mission-aligned improvement.
-
-## Success indicators
-
-Neo is improving when it becomes easier to understand, safer to operate, faster to
-use, more consistent across providers, and better at showing evidence for completed
-work without growing unnecessary machinery.
+- No specialized file-read, file-edit, grep, glob, todo, or plan tools in the core agent loop.
+- No automatic context compaction or progress-nagging reminders.
+- No embedded JavaScript/TypeScript plugin VM, background daemon, web UI, or Electron desktop shell.
+- No unauthorized consumer OAuth scraping for third-party subscription plans.
+- No per-command interactive approval popups.

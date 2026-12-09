@@ -4,63 +4,51 @@ on:
   push:
     branches:
       - main
+      - minimal-harness
+      - v2-workspace
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  go:
-    name: Go checks
-    runs-on: ubuntu-latest
+  check:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          components: rustfmt, clippy
 
-      # The grep and glob tools shell out to ripgrep. Without it their tests
-      # skip, which would hide regressions in the search surface entirely.
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Format check
+        run: cargo fmt --all --check
 
-      - name: Build
-        run: go build ./...
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test with race detector
-        run: go test -race ./...
+      - name: Unit and integration tests
+        run: cargo test --locked --workspace
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Check formatting
+      - name: Installer script checks
         run: |
-          files="$(gofmt -l .)"
-          if [ -n "$files" ]; then
-            echo "$files"
-            exit 1
-          fi
+          bash -n install.sh
+          bash -n scripts/test-install.sh
+          ./scripts/test-install.sh
 
-  lint:
-    name: golangci-lint
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.12.2
+      - name: Release build and budgets
+        run: |
+          cargo build --release --locked
+          bytes=$(wc -c < target/release/neo | tr -d '[:space:]')
+          max=$((10 * 1024 * 1024))
+          echo "stripped_binary_bytes=$bytes budget=$max"
+          test "$bytes" -le "$max"
+          ./target/release/neo version

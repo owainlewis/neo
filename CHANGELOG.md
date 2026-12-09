@@ -4,6 +4,19 @@ All notable changes to Neo will be documented in this file.
 
 ## Unreleased
 
+### Product Direction & Rust Rewrite (`v3.0.0-alpha.1`)
+
+- Rewrote Neo from Go into a single-crate Rust binary (`#![forbid(unsafe_code)]`, `< 10 MB` stripped, `< 10 ms` startup, zero background daemon or JS runtime).
+- Shifted to a minimalist harness architecture: `bash` is the sole default tool, context lives in editable provider-native `transcript.json` with tail-preserving rollback to `transcript.last_good.json`, and every turn reports a transparent token, cache, cost, and elapsed-time meter.
+- Added first-class customizable system prompts: `~/.neo/prompt.md`, `system_prompt` / `system_prompt_file` / `system_prompt_append` config fields, `--system-prompt` / `--system-prompt-file` / `--append-system-prompt` CLI flags, `neo prompt` subcommand, and live `/prompt` TUI command.
+- Added modular out-of-process plugins (`~/.neo/plugins/` and trusted `.neo/plugins/`) with `plugin.json` manifests bundling skills, lazy MCP servers, prompt snippets, hooks, and opt-in tools, managed via `neo plugins` and `/plugins` with enable/disable controls and strict directory path containment.
+- Added opt-in parallel in-process `subagent` tool (`neo tools enable|disable subagent`, `/tools`).
+- Added transparent-background `ratatui` TUI with `λ` prompt, streaming Markdown, bracketed paste, multi-line composer (`Shift+Enter`/`Alt+Enter`), Tab completion for slash commands and skills, resumed-session transcript hydration (`neo -c`), and live cross-provider `/model` switching.
+- Added `neo doctor`, `neo sessions`, `neo stats`, `neo view`, `neo mcp`, and `neo acp` stdio server.
+- Added boundary-first host safety: default secret env scrubbing, non-login `bash -c`, folder trust gating, `--sandbox` (`sandbox-exec` / `bwrap`), `--worktree`, and bounded `pre_bash` hooks.
+- Added official OpenAI Sign in with ChatGPT PKCE loopback OAuth (`neo login`) alongside API keys for OpenAI, Anthropic, Gemini, OpenRouter, and OpenAI-compatible gateways.
+- Added cross-platform release workflow, verified SHA-256 `install.sh`, and `just install` / `just package` recipes.
+
 ## [v0.6.2] - 2026-08-04
 
 ### Security
