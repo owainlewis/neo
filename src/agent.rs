@@ -195,14 +195,12 @@ impl Agent {
 
         if let Some(prov) = provider {
             let new_kind = ProviderKind::parse(prov);
-            if new_kind != old_kind {
-                if !self.items.is_empty() {
-                    self.items = convert_transcript(&self.items, old_kind, new_kind);
-                    converted = true;
-                }
-                self.cfg.apply_provider_defaults(prov);
-                self.meta.provider = self.cfg.provider.clone();
+            if new_kind != old_kind && !self.items.is_empty() {
+                self.items = convert_transcript(&self.items, old_kind, new_kind);
+                converted = true;
             }
+            self.cfg.apply_provider_defaults(prov);
+            self.meta.provider = self.cfg.provider.clone();
         }
         self.cfg.model = model;
         self.meta.model = self.cfg.model.clone();
@@ -523,6 +521,8 @@ impl Agent {
                 Err(NeoError::Cancelled)
             }
             Err(err) => {
+                self.provider()
+                    .repair_tool_pairs(&mut self.items, &format!("[tool execution failed: {err}]"));
                 self.meta.status = "error".to_string();
                 let _ = self.save_transcript(false);
                 let _ = self.save_meta();
@@ -780,7 +780,15 @@ impl Agent {
                     }
                     return Err(NeoError::Cancelled);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    let completed: Vec<(String, String)> =
+                        results_by_idx.into_iter().flatten().collect();
+                    if !completed.is_empty() {
+                        self.provider()
+                            .append_tool_results(&mut self.items, &completed);
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(results_by_idx.into_iter().flatten().collect())
@@ -941,11 +949,10 @@ impl Agent {
             });
 
         let outcomes = join_all(futs).await;
-        if *cancel.borrow() {
-            return Err(NeoError::Cancelled);
-        }
+        let cancelled = *cancel.borrow();
 
         let mut results = Vec::with_capacity(outcomes.len());
+        let mut completed_before_cancel = Vec::new();
         for (call_id, sub_id, desc, text, child_meta, dur, ok) in outcomes {
             let (turns, bash_calls, cost) = if let Some(cm) = child_meta {
                 self.meta.model_calls += cm.model_calls;
@@ -977,7 +984,17 @@ impl Agent {
                 cost_usd: cost,
                 ok,
             });
+            if ok {
+                completed_before_cancel.push((call_id.clone(), text.clone()));
+            }
             results.push((call_id, text));
+        }
+        if cancelled {
+            if !completed_before_cancel.is_empty() {
+                self.provider()
+                    .append_tool_results(&mut self.items, &completed_before_cancel);
+            }
+            return Err(NeoError::Cancelled);
         }
         Ok(results)
     }
