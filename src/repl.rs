@@ -25,6 +25,7 @@ use ratatui::{Frame, Terminal};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::agent::{Agent, AgentEvent, TurnResult};
+use crate::bash::sandbox_write_roots;
 use crate::plugins::{
     OPTIONAL_TOOLS, active_plugins, discover_plugins, effective_skills, is_optional_tool,
 };
@@ -1316,21 +1317,14 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize
         left_len = 2 + s.len();
         left_spans.push(Span::styled(s, Style::default().fg(C_MUTED)));
     } else if h.turn > 0 {
-        let ctx = fmt_k(h.last_context_tokens);
-        let win = h
-            .context_window
-            .map(|cw| format!(" / {}", fmt_k(cw)))
-            .unwrap_or_default();
-        let mut plain = format!("  turn {} · {ctx}{win}", h.turn);
+        let (ctx_label, ctx_color) = context_meter_display(h.last_context_tokens, h.context_window);
+        let mut plain = format!("  turn {} · {ctx_label}", h.turn);
         left_spans.push(Span::styled(
             format!("turn {}", h.turn),
             Style::default().fg(C_MUTED),
         ));
         left_spans.push(Span::styled(" · ", Style::default().fg(C_FAINT)));
-        left_spans.push(Span::styled(
-            format!("{ctx}{win}"),
-            Style::default().fg(C_ACCENT),
-        ));
+        left_spans.push(Span::styled(ctx_label, Style::default().fg(ctx_color)));
         if let Some(p) = (h.cached_tokens * 100).checked_div(h.input_tokens) {
             let lbl = format!("{p}% cached");
             plain.push_str(&format!(" · {lbl}"));
@@ -1756,12 +1750,16 @@ async fn handle_slash(
                 trusted,
                 &agent.cfg.agents_file,
             );
+            let tp = agent.transcript_path();
+            let file_size = fs::metadata(&tp)
+                .map(|m| format!(" · {}", fmt_bytes(m.len())))
+                .unwrap_or_default();
             app.push_note(
                 "·",
                 C_MUTED,
                 format!(
-                    "{} ({} items · {} tokens · {} edits) · instructions: {}",
-                    agent.transcript_path().display(),
+                    "{} ({} items{file_size} · {} tokens · {} edits) · instructions: {}",
+                    tp.display(),
                     agent.items.len(),
                     agent.meta.last_context_tokens,
                     agent.meta.transcript_edits,
@@ -1785,19 +1783,27 @@ async fn handle_slash(
                 global.sandbox = agent.cfg.sandbox;
                 global.save_global(&agent.home)?;
             }
-            app.push_note(
-                "✓",
-                C_SAGE,
-                format!(
-                    "sandbox {}{}",
-                    if agent.cfg.sandbox { "on" } else { "off" },
-                    if args.contains(&"--save") {
-                        " · saved"
-                    } else {
-                        ""
-                    }
-                ),
-            );
+            let saved = if args.contains(&"--save") {
+                " · saved"
+            } else {
+                ""
+            };
+            let detail = if agent.cfg.sandbox {
+                let roots = sandbox_write_roots(&agent.cfg.workdir, Some(&agent.session_dir))
+                    .into_iter()
+                    .map(|p| shorten_home(&p))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let env_note = if agent.cfg.allow_env.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · allow_env: {}", agent.cfg.allow_env.join(", "))
+                };
+                format!("sandbox on{saved} · writes: {roots} (reads unrestricted){env_note}")
+            } else {
+                format!("sandbox off{saved}")
+            };
+            app.push_note("✓", C_SAGE, detail);
         }
         "/login" => return Ok(SlashOutcome::Login),
         "/effort" => match args.get(1).copied() {
@@ -2624,6 +2630,32 @@ fn one_line(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn context_meter_display(used: u64, window: Option<u64>) -> (String, Color) {
+    let ctx = fmt_k(used);
+    let Some(cw) = window.filter(|&w| w > 0) else {
+        return (ctx, C_ACCENT);
+    };
+    let pct = (used.saturating_mul(100)) / cw;
+    let base = format!("{ctx} / {}", fmt_k(cw));
+    if pct >= 95 {
+        (format!("{base} ({pct}%!)"), C_CORAL)
+    } else if pct >= 80 {
+        (format!("{base} ({pct}%)"), C_AMBER)
+    } else {
+        (base, C_ACCENT)
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn fmt_k(n: u64) -> String {
     if n >= 100_000 {
         format!("{}k", n / 1_000)
@@ -2949,5 +2981,24 @@ mod tests {
         app.pending_prompts.push_back("queued 2".into());
         cancel_running_turn(&mut app);
         assert!(app.pending_prompts.is_empty());
+    }
+
+    #[test]
+    fn context_meter_display_warns_at_80_and_95_percent() {
+        let (lbl_ok, col_ok) = context_meter_display(50_000, Some(200_000));
+        assert_eq!(lbl_ok, "50.0k / 200k");
+        assert_eq!(col_ok, C_ACCENT);
+
+        let (lbl_warn, col_warn) = context_meter_display(165_000, Some(200_000));
+        assert_eq!(lbl_warn, "165k / 200k (82%)");
+        assert_eq!(col_warn, C_AMBER);
+
+        let (lbl_crit, col_crit) = context_meter_display(192_000, Some(200_000));
+        assert_eq!(lbl_crit, "192k / 200k (96%!)");
+        assert_eq!(col_crit, C_CORAL);
+
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2.0 KB");
+        assert_eq!(fmt_bytes(2 * 1024 * 1024), "2.0 MB");
     }
 }

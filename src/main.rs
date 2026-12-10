@@ -10,6 +10,7 @@ use tokio::sync::watch;
 
 use neo::agent::{Agent, AgentEvent};
 use neo::auth::{AuthStore, neo_home};
+use neo::bash::sandbox_write_roots;
 use neo::plugins::{
     OPTIONAL_TOOLS, active_plugins, discover_plugins, effective_mcp_servers,
     effective_plugin_prompts, effective_tools, is_optional_tool, scaffold_plugin,
@@ -1257,14 +1258,31 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
         "bwrap"
     };
     let sandbox_ok = find_in_path(sandbox_bin);
+    let sandbox_mode = if cfg.sandbox { "on" } else { "off" };
     println!(
-        "  sandbox:  {} ({sandbox_bin})",
+        "  sandbox:  {sandbox_mode}, {} ({sandbox_bin}, restricts writes only)",
         if sandbox_ok {
             "available"
         } else {
             "unavailable"
         }
     );
+    let write_roots = sandbox_write_roots(cwd, None)
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("  writes:   {write_roots} (+ session dir & TMPDIR when --sandbox is active)");
+    if cfg.allow_env.is_empty() {
+        println!(
+            "  env:      pattern scrubbing active (*KEY*, *SECRET*, *TOKEN*, *PASSWORD*, *CREDENTIAL*, *PRIVATE*, *AUTH*)"
+        );
+    } else {
+        println!(
+            "  env:      pattern scrubbing active; allow_env passthrough: {}",
+            cfg.allow_env.join(", ")
+        );
+    }
     if !hard_errors.is_empty() {
         return Err(NeoError::Message(format!(
             "doctor found blocking issue(s): {}",

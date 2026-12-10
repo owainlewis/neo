@@ -3413,6 +3413,8 @@ fn cli_validation_doctor_login_hints_and_sessions_filtering() {
     let doc_stdout = String::from_utf8_lossy(&doc_ok.stdout);
     assert!(doc_stdout.contains("defaults (no "));
     assert!(doc_stdout.contains("chmod 600"));
+    assert!(doc_stdout.contains("restricts writes only"));
+    assert!(doc_stdout.contains("pattern scrubbing active"));
 
     fs::write(
         home.join("config.json"),
@@ -3465,5 +3467,236 @@ fn cli_validation_doctor_login_hints_and_sessions_filtering() {
     assert!(
         sess_stdout.contains("20250101-000000-oldrepoa"),
         "expected older repo_a session to be found: {sess_stdout}"
+    );
+}
+
+#[tokio::test]
+async fn bash_detects_binary_output_and_kills_background_grandchildren_on_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let workdir = tmp.path().join("work");
+    let session_dir = tmp.path().join("sess");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::create_dir_all(&session_dir).unwrap();
+
+    let opts = BashOptions {
+        workdir: workdir.clone(),
+        session_dir: session_dir.clone(),
+        neo_bin: "neo".into(),
+        default_timeout_s: 10,
+        max_output_chars: 2000,
+        sandbox: false,
+        allow_env: Vec::new(),
+        pre_bash_hook: None,
+    };
+    let (_tx, mut rx) = watch::channel(false);
+
+    // 1. Binary stdout is summarized with byte count + saved file path instead of dumping replacement chars.
+    let bin_file = workdir.join("sample.bin");
+    let mut raw = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    raw.extend_from_slice(&[0u8, 1, 2, 3, 255, 254, 0, 42]);
+    fs::write(&bin_file, &raw).unwrap();
+    let out = run_bash(&opts, "cat sample.bin", Some(5), 1, 1, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        out.text.contains("[binary output,") && out.text.contains("saved to "),
+        "expected binary output summary, got: {}",
+        out.text
+    );
+    assert!(!out.text.contains('\u{FFFD}'));
+    let spooled = fs::read(&out.output_file).unwrap();
+    assert!(
+        spooled.ends_with(&raw),
+        "raw binary bytes must remain intact on disk"
+    );
+
+    // 2. Plain UTF-8 text (including emojis/ANSI) is NOT misclassified as binary.
+    let txt_out = run_bash(
+        &opts,
+        "printf '\\033[32mhello 🚀\\033[0m\\n'",
+        Some(5),
+        1,
+        2,
+        &mut rx,
+    )
+    .await
+    .unwrap();
+    assert!(txt_out.text.contains("hello 🚀"));
+    assert!(!txt_out.text.contains("[binary output"));
+
+    // 3. Background grandchild spawned inside bash is terminated by process-group kill on timeout.
+    let pid_file = workdir.join("grandchild.pid");
+    let cmd = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+    let timed = run_bash(&opts, &cmd, Some(1), 1, 3, &mut rx).await.unwrap();
+    assert!(timed.killed);
+    let child_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Give the OS a moment to reap, then confirm `kill -0 <pid>` fails (process is dead).
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &child_pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(
+        !alive,
+        "background grandchild pid {child_pid} survived process-group timeout kill"
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_arguments_and_crash_resume_preserve_recoverable_transcript() {
+    // 1. Malformed JSON arguments and missing `command` produce clean tool error replies and let the turn complete.
+    let bad_calls_sse = [
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "bad_json",
+                    "name": "bash",
+                    "arguments": "{not valid json"
+                }
+            }),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "missing_cmd",
+                    "name": "bash",
+                    "arguments": "{}"
+                }
+            }),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+    let ok_sse = [
+        sse(
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "delta": "recovered after bad args"}),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "recovered after bad args"}]}}),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 20, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+
+    let (base, reqs) = spawn_mock_server(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: bad_calls_sse,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: ok_sse,
+        },
+    ])
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    AuthStore::new(home.clone())
+        .set_api_key("OPENAI_API_KEY", Some("sk-test"))
+        .unwrap();
+    let cfg = Config {
+        provider: "openai-responses".into(),
+        model: "gpt-6-astra".into(),
+        api_base: base,
+        auth: "api_key".into(),
+        workdir: workdir.clone(),
+        ..Config::default()
+    };
+    let sdir = new_session_dir(&home).unwrap();
+    let mut agent = Agent::open(home.clone(), sdir.clone(), cfg.clone()).unwrap();
+    let (_tx, mut rx) = watch::channel(false);
+    let turn = agent
+        .submit("test bad args", false, &[], &mut |_| {}, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "done");
+    assert_eq!(turn.reply, "recovered after bad args");
+    let req2_str = serde_json::to_string(&reqs.lock().unwrap()[1].body).unwrap();
+    assert!(req2_str.contains("bash: invalid JSON arguments"));
+    assert!(req2_str.contains("bash: missing required string argument"));
+
+    // 2. Crash-restart with an unpaired function_call matching saved SHA repairs immediately on resume.
+    agent.items.push(json!({
+        "type": "function_call",
+        "call_id": "crashed_call",
+        "name": "bash",
+        "arguments": "{\"command\":\"echo hi\"}"
+    }));
+    let crashed_bytes = serde_json::to_vec_pretty(&agent.items).unwrap();
+    fs::write(sdir.join("transcript.json"), &crashed_bytes).unwrap();
+    agent.meta.transcript_sha = neo::session::sha256_hex(&crashed_bytes);
+    fs::write(
+        sdir.join(".state/meta.json"),
+        serde_json::to_vec_pretty(&agent.meta).unwrap(),
+    )
+    .unwrap();
+
+    let resumed = Agent::open(home.clone(), sdir.clone(), cfg.clone()).unwrap();
+    assert_eq!(
+        resumed
+            .provider()
+            .repair_tool_pairs(&mut resumed.items.clone(), "[check]"),
+        0,
+        "resuming after crash must leave zero unpaired calls"
+    );
+    assert!(
+        resumed
+            .items
+            .iter()
+            .any(
+                |it| it.get("call_id").and_then(Value::as_str) == Some("crashed_call")
+                    && it.get("type").and_then(Value::as_str) == Some("function_call_output")
+            )
+    );
+
+    // 3. Offline user edit (SHA mismatch) must NOT overwrite transcript.last_good.json on resume.
+    let last_good_before =
+        fs::read_to_string(sdir.join(".state/transcript.last_good.json")).unwrap();
+    let mut offline_items = resumed.items.clone();
+    offline_items.push(json!({
+        "type": "function_call",
+        "call_id": "offline_edited_call",
+        "name": "bash",
+        "arguments": "{\"command\":\"echo edited\"}"
+    }));
+    fs::write(
+        sdir.join("transcript.json"),
+        serde_json::to_vec_pretty(&offline_items).unwrap(),
+    )
+    .unwrap();
+    let _resumed_offline = Agent::open(home, sdir.clone(), cfg).unwrap();
+    let last_good_after =
+        fs::read_to_string(sdir.join(".state/transcript.last_good.json")).unwrap();
+    assert_eq!(
+        last_good_before, last_good_after,
+        "offline edit on resume must preserve last_good checkpoint for rollback"
     );
 }
