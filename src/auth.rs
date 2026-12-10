@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
 use crate::{NeoError, Result};
@@ -454,6 +454,18 @@ impl AuthStore {
         new_account: bool,
         no_browser: bool,
     ) -> Result<ChatGptAccount> {
+        let (_tx, mut rx) = watch::channel(false);
+        self.login_chatgpt_cancellable(client, new_account, no_browser, &mut rx)
+            .await
+    }
+
+    pub async fn login_chatgpt_cancellable(
+        &self,
+        client: &reqwest::Client,
+        new_account: bool,
+        no_browser: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<ChatGptAccount> {
         let host_id = self.host_id()?;
         let existing = if new_account {
             None
@@ -507,7 +519,7 @@ impl AuthStore {
             open_browser(&url);
         }
 
-        let cb = wait_for_callback(listener, &state, Duration::from_secs(600)).await?;
+        let cb = wait_for_callback(listener, &state, Duration::from_secs(600), cancel).await?;
         if let Some(err) = cb.get("error") {
             return Err(NeoError::Message(format!(
                 "ChatGPT sign-in was not completed ({err})"
@@ -767,18 +779,30 @@ async fn wait_for_callback(
     listener: TcpListener,
     expected_state: &str,
     timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<BTreeMap<String, String>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        if *cancel.borrow() {
+            return Err(NeoError::Cancelled);
+        }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             return Err(NeoError::Message(
                 "timed out waiting for browser sign-in".into(),
             ));
         }
-        let (mut stream, _) = tokio::time::timeout(rem, listener.accept())
-            .await
-            .map_err(|_| NeoError::Message("timed out waiting for browser sign-in".into()))??;
+        let (mut stream, _) = tokio::select! {
+            res = tokio::time::timeout(rem, listener.accept()) => {
+                res.map_err(|_| NeoError::Message("timed out waiting for browser sign-in".into()))??
+            }
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    return Err(NeoError::Cancelled);
+                }
+                continue;
+            }
+        };
         let read_rem = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(Duration::from_secs(15));
