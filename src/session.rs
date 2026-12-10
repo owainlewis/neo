@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -739,7 +739,24 @@ pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn queue_image_view(session_dir: &Path, image_path: &Path, max_bytes: usize) -> Result<String> {
-    let raw = fs::read(image_path)?;
+    let meta = fs::metadata(image_path)?;
+    if !meta.is_file() {
+        return Err(NeoError::Message(format!(
+            "image path is not a regular file: {}",
+            image_path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(NeoError::Message(format!(
+            "image exceeds max size ({} > {} bytes)",
+            meta.len(),
+            max_bytes
+        )));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    File::open(image_path)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
         return Err(NeoError::Message(format!(
             "image exceeds max size ({} > {} bytes)",

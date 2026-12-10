@@ -812,7 +812,7 @@ async fn handle_model_cmd(
                 &cfg.auth,
                 &cfg.api_base,
                 &cfg.api_key_env,
-                false,
+                None,
             )
             .await
             .ok()
