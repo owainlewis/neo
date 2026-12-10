@@ -868,7 +868,12 @@ pub fn default_home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::format_utc_stamp;
+    use super::{Config, format_utc_stamp};
+
+    #[test]
+    fn default_config_keeps_bash_as_sole_default_tool() {
+        assert_eq!(Config::default().tools, vec!["bash".to_string()]);
+    }
 
     #[test]
     fn utc_stamp_formats_epoch_leap_day_and_year_boundaries() {

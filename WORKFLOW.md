@@ -13,7 +13,7 @@ Read and follow this file before pushing any branch or opening a pull request. I
    - `cargo clippy --locked --workspace --all-targets -- -D warnings`
    - `cargo test --locked --workspace` (hermetic mock HTTP/SSE tests only; zero live LLM API calls)
    - `bash -n` on shell scripts and `./scripts/test-install.sh` (including temp-dir leak checks)
-   - Neo RSI invariant guards (`src/prompt.md <= 250` words, safety lints in `Cargo.toml`, `bash` as sole default tool, and secret pattern scan)
+   - Neo RSI invariant guards (`src/prompt.md <= 250` words, active safety lints in `Cargo.toml`, `bash`-only default tool unit test, and secret pattern scan across source, tests, docs, scripts, and CI)
 2. Before pushing or opening a PR, run `./check.sh --full` (or `just rsi-check`) to also verify the stripped release binary (`<= 10 MB`), median cold startup (`< 10 ms`), and emit `RSI_METRICS`.
 3. For any change claiming a latency, binary-size, or memory improvement, record before-and-after `RSI_METRICS` and revert changes that do not measurably improve the baseline.
 
@@ -35,6 +35,7 @@ Read and follow this file before pushing any branch or opening a pull request. I
    - `## Changes`
    - `## Verification` (exact commands run and `RSI_METRICS` output)
    - `## Risks`
+   - `## Principles check` (confirming no `MISSION.md` non-goal or Anti-Fluff rule was violated)
 
 ## 5. CI and Merge Gate
 1. Watch all required GitHub Actions checks (`macos-latest` and `ubuntu-latest`) via `gh pr checks --watch`.
