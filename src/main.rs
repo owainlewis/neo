@@ -16,9 +16,9 @@ use neo::plugins::{
 };
 use neo::providers::{KNOWN_MODELS, fetch_remote_models};
 use neo::session::{
-    Config, collect_session_metas, create_worktree, default_neo_bin, find_latest_session,
-    is_trusted_dir, new_session_dir, queue_image_view, render_system_prompt, resolve_agents_file,
-    resolve_base_system_prompt, trust_dir, write_atomic,
+    Config, collect_session_metas, collect_session_metas_for_workdir, create_worktree,
+    default_neo_bin, find_latest_session, is_trusted_dir, new_session_dir, queue_image_view,
+    render_system_prompt, resolve_agents_file, resolve_base_system_prompt, trust_dir, write_atomic,
 };
 use neo::{DEFAULT_PROMPT, NeoError, Result, VERSION};
 
@@ -81,11 +81,11 @@ struct Cli {
     tools: Option<Vec<String>>,
 
     /// Replace the default system prompt with inline text
-    #[arg(long = "system-prompt")]
+    #[arg(long = "system-prompt", conflicts_with = "system_prompt_file")]
     system_prompt: Option<String>,
 
     /// Replace the default system prompt with a Markdown/text file
-    #[arg(long = "system-prompt-file")]
+    #[arg(long = "system-prompt-file", conflicts_with = "system_prompt")]
     system_prompt_file: Option<PathBuf>,
 
     /// Append instructions to the active system prompt
@@ -105,7 +105,7 @@ struct Cli {
     disable_plugin: Vec<String>,
 
     /// Run inside a fresh git worktree
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["continue_last", "session"])]
     worktree: bool,
 
     /// Restrict bash writes to workdir and session dir (sandbox-exec / bwrap)
@@ -374,6 +374,7 @@ fn run() -> Result<()> {
             } => {
                 let mut cfg = Config::load_global(&home)?;
                 if let Some(p) = provider {
+                    validate_provider(&p)?;
                     cfg.apply_provider_defaults(&p);
                 }
                 if let Some(m) = model {
@@ -439,6 +440,7 @@ async fn run_agent(cli: Cli, home: PathBuf) -> Result<()> {
     };
 
     if let Some(p) = &cli.provider {
+        validate_provider(p)?;
         cfg.apply_provider_defaults(p);
     }
     if let Some(m) = cli.model {
@@ -451,9 +453,11 @@ async fn run_agent(cli: Cli, home: PathBuf) -> Result<()> {
         cfg.api_key_env = env_name;
     }
     if let Some(auth) = cli.auth {
+        validate_auth_mode(&auth)?;
         cfg.auth = auth;
     }
     if let Some(effort) = cli.effort {
+        validate_effort(&effort)?;
         cfg.reasoning_effort = Some(effort);
     }
     if let Some(tools) = cli.tools {
@@ -529,6 +533,11 @@ async fn run_agent(cli: Cli, home: PathBuf) -> Result<()> {
         } else {
             raw_prompt
         };
+        if prompt.trim().is_empty() {
+            return Err(NeoError::Message(
+                "prompt cannot be empty; pass a non-empty string to `-p`".into(),
+            ));
+        }
         let (tx, mut rx) = watch::channel(false);
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
@@ -801,6 +810,7 @@ async fn handle_model_cmd(
                 .map(|(_, p)| *p)
         });
         if let Some(p) = prov {
+            validate_provider(p)?;
             cfg.apply_provider_defaults(p);
         }
         cfg.model = model_name.to_string();
@@ -1103,19 +1113,7 @@ fn handle_prompt_cmd(
 }
 
 fn print_sessions(home: &std::path::Path, cwd: &std::path::Path, limit: usize, all: bool) {
-    let target = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let metas = collect_session_metas(home, if all { limit } else { limit * 5 });
-    let filtered: Vec<_> = metas
-        .into_iter()
-        .filter(|(_, m)| {
-            if all {
-                return true;
-            }
-            let mdir = std::fs::canonicalize(&m.workdir).unwrap_or_else(|_| m.workdir.clone());
-            mdir == target
-        })
-        .take(limit)
-        .collect();
+    let filtered = collect_session_metas_for_workdir(home, (!all).then_some(cwd), limit);
 
     if filtered.is_empty() {
         println!(
@@ -1159,9 +1157,14 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
     println!("  home:     {}", home.display());
     println!("  workdir:  {}", cwd.display());
 
+    let cfg_path = home.join("config.json");
     let cfg = match Config::load_global(home) {
         Ok(c) => {
-            println!("  config:   ok ({})", home.join("config.json").display());
+            if cfg_path.exists() {
+                println!("  config:   ok ({})", cfg_path.display());
+            } else {
+                println!("  config:   defaults (no {})", cfg_path.display());
+            }
             c
         }
         Err(e) => {
@@ -1169,6 +1172,8 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
             return Err(e);
         }
     };
+
+    let mut hard_errors: Vec<String> = Vec::new();
 
     let store = AuthStore::new(home.to_path_buf());
     let auth_state = if store.plan_signs(&cfg.provider, &cfg.auth, &cfg.api_base, &cfg.api_key_env)
@@ -1182,6 +1187,22 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
         format!("not signed in (run `neo login` or set {})", cfg.api_key_env)
     };
     println!("  auth:     {auth_state}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ap = store.auth_path();
+        if let Ok(meta) = std::fs::metadata(&ap) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                println!(
+                    "    ! WARNING: {} has mode {:04o}; run `chmod 600 {}`",
+                    ap.display(),
+                    mode,
+                    ap.display()
+                );
+            }
+        }
+    }
     println!("  model:    {} ({})", cfg.model, cfg.provider);
 
     let trusted = is_trusted_dir(home, cwd);
@@ -1192,7 +1213,10 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
 
     match resolve_base_system_prompt(home, &cfg) {
         Ok((_, src)) => println!("  prompt:   {src}"),
-        Err(e) => println!("  prompt:   ERROR ({e})"),
+        Err(e) => {
+            println!("  prompt:   ERROR ({e})");
+            hard_errors.push(format!("prompt: {e}"));
+        }
     }
     let agents_status = if cfg.agents_file.trim().is_empty() {
         "disabled".to_string()
@@ -1221,21 +1245,18 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
         }
     }
 
-    let bash_ok = std::process::Command::new("bash")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let bash_ok = find_in_path("bash");
     println!("  bash:     {}", if bash_ok { "ok" } else { "MISSING" });
+    if !bash_ok {
+        hard_errors.push("bash not found in PATH".to_string());
+    }
 
     let sandbox_bin = if cfg!(target_os = "macos") {
         "sandbox-exec"
     } else {
         "bwrap"
     };
-    let sandbox_ok = std::process::Command::new("which")
-        .arg(sandbox_bin)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let sandbox_ok = find_in_path(sandbox_bin);
     println!(
         "  sandbox:  {} ({sandbox_bin})",
         if sandbox_ok {
@@ -1244,6 +1265,12 @@ fn run_doctor(home: &std::path::Path, cwd: &std::path::Path) -> Result<()> {
             "unavailable"
         }
     );
+    if !hard_errors.is_empty() {
+        return Err(NeoError::Message(format!(
+            "doctor found blocking issue(s): {}",
+            hard_errors.join("; ")
+        )));
+    }
     Ok(())
 }
 
@@ -1267,24 +1294,139 @@ async fn handle_login(
             Ok(())
         }
         Some(other) => {
-            let env_name = match other {
-                "openai" => "OPENAI_API_KEY",
-                "anthropic" => "ANTHROPIC_API_KEY",
-                "gemini" => "GEMINI_API_KEY",
-                "openrouter" => "OPENROUTER_API_KEY",
-                custom => custom,
+            let (env_name, suggested_model) = match other {
+                "openai" => ("OPENAI_API_KEY", Some("gpt-6-astra")),
+                "anthropic" => ("ANTHROPIC_API_KEY", Some("claude-sonnet-5-5")),
+                "gemini" => ("GEMINI_API_KEY", Some("gemini-4-neon")),
+                "openrouter" => ("OPENROUTER_API_KEY", Some("deepseek-v4-pro")),
+                custom => (custom, None),
             };
             eprint!("Paste value for {env_name}: ");
             io::stderr().flush()?;
-            let mut key = String::new();
-            io::stdin().read_line(&mut key)?;
+            let key = read_secret_line()?;
             let trimmed = key.trim();
             if trimmed.is_empty() {
                 return Err(NeoError::Message("empty key; nothing saved".into()));
             }
             store.set_api_key(env_name, Some(trimmed))?;
             println!("Saved {env_name} in {}.", store.auth_path().display());
+            if let Some(model) = suggested_model {
+                let active_env = Config::load_global(home)
+                    .ok()
+                    .map(|c| c.api_key_env)
+                    .unwrap_or_else(|| "OPENAI_API_KEY".to_string());
+                if active_env != env_name {
+                    println!("Next: `neo model {model}` to switch your default provider.");
+                }
+            }
             Ok(())
+        }
+    }
+}
+
+fn validate_provider(provider: &str) -> Result<()> {
+    match provider {
+        "openai-responses" | "anthropic" | "openai-chat" | "gemini" | "openrouter" => Ok(()),
+        other => Err(NeoError::Message(format!(
+            "unknown provider `{other}` (valid: openai-responses, anthropic, openai-chat, gemini, openrouter)"
+        ))),
+    }
+}
+
+fn validate_auth_mode(auth: &str) -> Result<()> {
+    match auth {
+        "auto" | "chatgpt" | "api_key" | "none" => Ok(()),
+        other => Err(NeoError::Message(format!(
+            "unknown auth mode `{other}` (valid: auto, chatgpt, api_key, none)"
+        ))),
+    }
+}
+
+fn validate_effort(effort: &str) -> Result<()> {
+    match effort {
+        "low" | "medium" | "high" => Ok(()),
+        other => Err(NeoError::Message(format!(
+            "unknown reasoning effort `{other}` (valid: low, medium, high)"
+        ))),
+    }
+}
+
+fn find_in_path(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_secret_line() -> Result<String> {
+    if !io::stdin().is_terminal() {
+        let mut key = String::new();
+        io::stdin().read_line(&mut key)?;
+        return Ok(key);
+    }
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let _guard = RawModeGuard;
+    let mut buf = String::new();
+    loop {
+        match crossterm::event::read()? {
+            crossterm::event::Event::Key(k)
+                if matches!(
+                    k.kind,
+                    crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
+                ) =>
+            {
+                match (k.code, k.modifiers) {
+                    (crossterm::event::KeyCode::Enter, _) => {
+                        eprintln!();
+                        return Ok(buf);
+                    }
+                    (
+                        crossterm::event::KeyCode::Char('c'),
+                        crossterm::event::KeyModifiers::CONTROL,
+                    )
+                    | (crossterm::event::KeyCode::Esc, _) => {
+                        eprintln!();
+                        return Err(NeoError::Cancelled);
+                    }
+                    (crossterm::event::KeyCode::Backspace, _) => {
+                        buf.pop();
+                    }
+                    (crossterm::event::KeyCode::Char(c), m)
+                        if !m.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                    {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            crossterm::event::Event::Paste(text) => {
+                buf.push_str(text.trim_matches(['\r', '\n']));
+            }
+            _ => {}
         }
     }
 }

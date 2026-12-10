@@ -6,6 +6,7 @@ API_BASE="${NEO_GITHUB_API:-https://api.github.com}"
 DOWNLOAD_BASE="${NEO_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download}"
 VERSION=""
 BIN_DIR="${NEO_BIN_DIR:-${HOME}/.local/bin}"
+TMP_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -88,35 +89,35 @@ main() {
   need_cmd curl
   need_cmd tar
 
-  local target archive tmp_dir expected actual
+  local target archive expected actual
   target="$(detect_target)"
   if [ -z "$VERSION" ]; then
     VERSION="$(resolve_latest_version)"
   fi
 
   archive="neo-${VERSION}-${target}.tar.gz"
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR:-}"' EXIT
 
   printf 'Downloading %s (%s)...\n' "$archive" "$VERSION"
-  curl -fsSL "${DOWNLOAD_BASE}/${VERSION}/${archive}" -o "${tmp_dir}/${archive}" \
+  curl -fsSL "${DOWNLOAD_BASE}/${VERSION}/${archive}" -o "${TMP_DIR}/${archive}" \
     || die "failed to download ${DOWNLOAD_BASE}/${VERSION}/${archive}"
-  curl -fsSL "${DOWNLOAD_BASE}/${VERSION}/checksums.txt" -o "${tmp_dir}/checksums.txt" \
+  curl -fsSL "${DOWNLOAD_BASE}/${VERSION}/checksums.txt" -o "${TMP_DIR}/checksums.txt" \
     || die "failed to download checksums.txt"
 
-  expected="$(awk -v f="$archive" '$2 == f || $2 == ("*" f) { print $1; exit }' "${tmp_dir}/checksums.txt")"
+  expected="$(awk -v f="$archive" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/checksums.txt")"
   [ -n "$expected" ] || die "checksum for ${archive} not found in checksums.txt"
 
-  actual="$(sha256_file "${tmp_dir}/${archive}")"
+  actual="$(sha256_file "${TMP_DIR}/${archive}")"
   if [ "$expected" != "$actual" ]; then
     die "checksum mismatch for ${archive} (expected ${expected}, got ${actual})"
   fi
 
-  tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}"
-  [ -f "${tmp_dir}/neo" ] || die "archive did not contain neo binary"
+  tar -xzf "${TMP_DIR}/${archive}" -C "${TMP_DIR}"
+  [ -f "${TMP_DIR}/neo" ] || die "archive did not contain neo binary"
 
   mkdir -p "${BIN_DIR}"
-  install -m 0755 "${tmp_dir}/neo" "${BIN_DIR}/neo"
+  install -m 0755 "${TMP_DIR}/neo" "${BIN_DIR}/neo"
 
   local installed_ver
   installed_ver="$("${BIN_DIR}/neo" version 2>/dev/null || printf 'neo %s' "$VERSION")"
