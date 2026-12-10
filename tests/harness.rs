@@ -3277,3 +3277,26 @@ fn linked_git_write_dirs_resolves_from_nested_worktree_subdir() {
         canon_repo_git.display()
     );
 }
+
+#[tokio::test]
+async fn login_chatgpt_cancellable_aborts_promptly() {
+    let tmp = TempDir::new().unwrap();
+    let store = AuthStore::new(tmp.path().join("home"));
+    let client = reqwest::Client::new();
+    let (tx, mut rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+    });
+    let started = std::time::Instant::now();
+    let err = store
+        .login_chatgpt_cancellable(&client, false, true, &mut rx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, neo::NeoError::Cancelled));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "login cancellation took too long: {:?}",
+        started.elapsed()
+    );
+}

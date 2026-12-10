@@ -1141,8 +1141,8 @@ fn print_sessions(home: &std::path::Path, cwd: &std::path::Path, limit: usize, a
         };
         println!(
             "{:<24} {:<18} {:>5} {:>7}  {}",
-            &name[..name.len().min(24)],
-            &m.model[..m.model.len().min(18)],
+            truncate_chars(&name, 24),
+            truncate_chars(&m.model, 18),
             m.turn,
             cost,
             m.workdir.display()
@@ -1356,8 +1356,8 @@ fn print_stats(home: &std::path::Path, limit: usize) {
         };
         println!(
             "{:<24} {:<18} {:>5} {:>5} {:>9} {:>6} {:>7}",
-            &name[..name.len().min(24)],
-            &m.model[..m.model.len().min(18)],
+            truncate_chars(name, 24),
+            truncate_chars(&m.model, 18),
             m.turn,
             m.bash_calls,
             m.input_tokens,
@@ -1375,4 +1375,8 @@ fn print_stats(home: &std::path::Path, limit: usize) {
         total_out,
         total_cost
     );
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }

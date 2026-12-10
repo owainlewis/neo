@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,35 @@ impl TerminalGuard {
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
     }
+
+    fn suspend(&mut self) -> Result<()> {
+        disable_raw_mode()?;
+        execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        )?;
+        self.terminal.show_cursor()?;
+        Ok(())
+    }
+
+    fn resume(&mut self, workdir: &Path) -> Result<()> {
+        enable_raw_mode()?;
+        execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableBracketedPaste
+        )?;
+        let name = workdir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("neo");
+        let _ = write!(self.terminal.backend_mut(), "\x1b]0;λ neo · {name}\x07");
+        let _ = self.terminal.backend_mut().flush();
+        self.terminal.clear()?;
+        Ok(())
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -131,6 +161,10 @@ struct HeaderSnapshot {
 
 impl HeaderSnapshot {
     fn from_agent(agent: &Agent, trusted: bool) -> Self {
+        Self::from_agent_with_branch(agent, trusted, git_branch(&agent.cfg.workdir))
+    }
+
+    fn from_agent_with_branch(agent: &Agent, trusted: bool, branch: Option<String>) -> Self {
         let plugins = active_plugins(&agent.home, &agent.cfg.workdir, trusted, &agent.cfg);
         let eff_tools = agent.effective_tools_for_session();
         let custom_prompt = agent.prompt_source != "built-in default"
@@ -147,7 +181,7 @@ impl HeaderSnapshot {
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
             dir: shorten_home(&agent.cfg.workdir),
-            branch: git_branch(&agent.cfg.workdir),
+            branch,
             auth_label: auth_status_label(agent),
             tools: eff_tools.join(", "),
             active_plugins: plugins.len(),
@@ -169,7 +203,10 @@ impl HeaderSnapshot {
 
 enum Block {
     User(String),
-    Assistant(String),
+    Assistant {
+        text: String,
+        lines: Vec<Line<'static>>,
+    },
     Tool {
         description: String,
         command: String,
@@ -194,6 +231,13 @@ enum Block {
     Plain(Vec<Line<'static>>),
 }
 
+impl Block {
+    fn assistant(text: String) -> Self {
+        let lines = render_markdown_lines(&text);
+        Self::Assistant { text, lines }
+    }
+}
+
 struct RunningState {
     started: Instant,
     label: String,
@@ -214,6 +258,8 @@ struct App {
     history: Vec<String>,
     history_idx: Option<usize>,
     scroll_from_bottom: usize,
+    last_max_scroll: usize,
+    pending_prompts: VecDeque<String>,
     verbose: bool,
     last_turn_s: Option<f64>,
     last_models: Vec<(String, Option<String>)>,
@@ -251,6 +297,8 @@ impl App {
             history,
             history_idx: None,
             scroll_from_bottom: 0,
+            last_max_scroll: 0,
+            pending_prompts: VecDeque::new(),
             verbose: false,
             last_turn_s: None,
             last_models: Vec::new(),
@@ -296,10 +344,11 @@ impl App {
     }
 
     fn push_assistant_delta(&mut self, delta: &str) {
-        if let Some(Block::Assistant(buf)) = self.blocks.last_mut() {
-            buf.push_str(delta);
+        if let Some(Block::Assistant { text, lines }) = self.blocks.last_mut() {
+            text.push_str(delta);
+            *lines = render_markdown_lines(text);
         } else {
-            self.blocks.push(Block::Assistant(delta.to_string()));
+            self.blocks.push(Block::assistant(delta.to_string()));
         }
     }
 
@@ -455,8 +504,10 @@ impl App {
         let prefix = &self.input[..self.cursor];
         let trimmed = prefix.trim_end_matches(char::is_whitespace);
         let new_pos = trimmed
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         self.input.drain(new_pos..self.cursor);
         self.cursor = new_pos;
@@ -494,27 +545,19 @@ impl App {
     }
 }
 
-pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
-    if !io::stdout().is_terminal() {
-        return Err(NeoError::Message(
-            "interactive mode requires a TTY; use `neo -p \"...\"` for non-interactive runs".into(),
-        ));
-    }
-
-    let mut guard = TerminalGuard::enter(&agent.cfg.workdir)?;
-    let mut app = App::new(&agent, trusted);
-    let mut idle_agent: Option<Agent> = Some(agent);
-
-    let stop_reader = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop_reader);
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InputMsg>();
-    let reader_thread = std::thread::spawn(move || {
+fn spawn_input_reader(
+    stop_flag: Arc<AtomicBool>,
+    in_tx: mpsc::UnboundedSender<InputMsg>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => {
                     if let Ok(ev) = event::read() {
                         match ev {
-                            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                            Event::Key(k)
+                                if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                            {
                                 if in_tx.send(InputMsg::Key(k)).is_err() {
                                     break;
                                 }
@@ -535,30 +578,54 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                 Err(_) => break,
             }
         }
-    });
+    })
+}
+
+pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
+    if !io::stdout().is_terminal() {
+        return Err(NeoError::Message(
+            "interactive mode requires a TTY; use `neo -p \"...\"` for non-interactive runs".into(),
+        ));
+    }
+
+    let mut guard = TerminalGuard::enter(&agent.cfg.workdir)?;
+    let mut app = App::new(&agent, trusted);
+    let mut idle_agent: Option<Agent> = Some(agent);
+
+    let mut stop_reader = Arc::new(AtomicBool::new(false));
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InputMsg>();
+    let mut reader_thread = spawn_input_reader(Arc::clone(&stop_reader), in_tx.clone());
 
     let mut tick = tokio::time::interval(Duration::from_millis(85));
-    let mut pending_prompt: Option<String> = None;
+    let mut dirty = true;
 
     while !app.should_quit {
-        guard.terminal.draw(|f| draw_ui(f, &app))?;
+        if dirty {
+            guard.terminal.draw(|f| draw_ui(f, &mut app))?;
+            dirty = false;
+        }
 
         tokio::select! {
             _ = tick.tick() => {
                 if app.running.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    dirty = true;
                 }
-                poll_running(&mut app, &mut idle_agent, trusted);
+                if poll_running(&mut app, &mut idle_agent, trusted) {
+                    dirty = true;
+                }
                 if idle_agent.is_some()
-                    && let Some(queued) = pending_prompt.take()
+                    && let Some(queued) = app.pending_prompts.pop_front()
                 {
                     app.blocks.push(Block::User(queued.clone()));
                     app.scroll_from_bottom = 0;
                     start_turn(&mut app, &mut idle_agent, queued, trusted);
+                    dirty = true;
                 }
             }
             maybe_msg = in_rx.recv() => {
                 let Some(msg) = maybe_msg else { break };
+                dirty = true;
                 match msg {
                     InputMsg::Resize => {}
                     InputMsg::Paste(text) => {
@@ -576,14 +643,54 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
 
                             if submitted.starts_with('/') {
                                 if let Some(ref mut ag) = idle_agent {
+                                    let prev_branch = app.header.branch.clone();
                                     match handle_slash(&submitted, ag, trusted, &mut app).await? {
                                         SlashOutcome::Exit => app.should_quit = true,
                                         SlashOutcome::Handled => {
+                                            app.header = HeaderSnapshot::from_agent_with_branch(ag, trusted, prev_branch);
+                                            app.refresh_slash_candidates(ag, trusted);
+                                        }
+                                        SlashOutcome::NewSession => {
                                             app.header = HeaderSnapshot::from_agent(ag, trusted);
                                             app.refresh_slash_candidates(ag, trusted);
                                         }
+                                        SlashOutcome::Login => {
+                                            // Suspend TUI cleanly so OAuth URL prints cleanly and Ctrl-C cancels immediately.
+                                            stop_reader.store(true, Ordering::Relaxed);
+                                            let _ = reader_thread.join();
+                                            guard.suspend()?;
+                                            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+                                            let login_res = tokio::select! {
+                                                r = ag.store.login_chatgpt_cancellable(&ag.client, false, false, &mut cancel_rx) => r,
+                                                _ = tokio::signal::ctrl_c() => {
+                                                    let _ = cancel_tx.send(true);
+                                                    Err(NeoError::Cancelled)
+                                                }
+                                            };
+                                            guard.resume(&ag.cfg.workdir)?;
+                                            stop_reader = Arc::new(AtomicBool::new(false));
+                                            reader_thread = spawn_input_reader(Arc::clone(&stop_reader), in_tx.clone());
+                                            match login_res {
+                                                Ok(acct) => {
+                                                    app.push_note(
+                                                        "✓",
+                                                        C_SAGE,
+                                                        format!(
+                                                            "signed in as {}",
+                                                            acct.email.as_deref().unwrap_or(&acct.subject)
+                                                        ),
+                                                    );
+                                                }
+                                                Err(NeoError::Cancelled) => {
+                                                    app.push_note("!", C_AMBER, "sign-in cancelled");
+                                                }
+                                                Err(err) => app.push_note("✗", C_CORAL, err.to_string()),
+                                            }
+                                            app.header = HeaderSnapshot::from_agent_with_branch(ag, trusted, prev_branch);
+                                            app.refresh_slash_candidates(ag, trusted);
+                                        }
                                         SlashOutcome::RunPrompt(expanded) => {
-                                            app.header = HeaderSnapshot::from_agent(ag, trusted);
+                                            app.header = HeaderSnapshot::from_agent_with_branch(ag, trusted, prev_branch);
                                             app.refresh_slash_candidates(ag, trusted);
                                             start_turn(&mut app, &mut idle_agent, expanded, trusted);
                                         }
@@ -596,7 +703,7 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                                 app.scroll_from_bottom = 0;
                                 start_turn(&mut app, &mut idle_agent, submitted, trusted);
                             } else {
-                                pending_prompt = Some(submitted.clone());
+                                app.pending_prompts.push_back(submitted.clone());
                                 app.push_note("·", C_MUTED, "queued for next turn");
                             }
                         }
@@ -649,7 +756,7 @@ fn start_turn(app: &mut App, idle_agent: &mut Option<Agent>, prompt: String, tru
     });
 }
 
-fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>, trusted: bool) {
+fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>, trusted: bool) -> bool {
     let mut drained = Vec::new();
     let mut finished = None;
     if let Some(run) = app.running.as_mut() {
@@ -660,6 +767,7 @@ fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>, trusted: bool) {
             finished = Some((done, run.started.elapsed().as_secs_f64()));
         }
     }
+    let changed = !drained.is_empty() || finished.is_some();
     for ev in drained {
         app.handle_agent_event(ev);
     }
@@ -688,14 +796,26 @@ fn poll_running(app: &mut App, idle_agent: &mut Option<Agent>, trusted: bool) {
             }
         }
     }
+    changed
+}
+
+fn cancel_running_turn(app: &mut App) {
+    if let Some(run) = app.running.as_ref() {
+        let _ = run.cancel_tx.send(true);
+    }
+    let dropped = app.pending_prompts.len();
+    app.pending_prompts.clear();
+    if dropped > 0 {
+        app.push_note("·", C_MUTED, format!("cleared {dropped} queued prompt(s)"));
+    }
 }
 
 fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> {
     let page = (term_height.saturating_sub(6) / 2).max(4) as usize;
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            if let Some(run) = app.running.as_ref() {
-                let _ = run.cancel_tx.send(true);
+            if app.running.is_some() {
+                cancel_running_turn(app);
                 return None;
             }
             if !app.input.is_empty() {
@@ -722,20 +842,26 @@ fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> 
             }
         }
         (KeyCode::Esc, _) => {
-            if let Some(run) = app.running.as_ref() {
-                let _ = run.cancel_tx.send(true);
+            if app.running.is_some() {
+                cancel_running_turn(app);
             } else if app.scroll_from_bottom > 0 {
                 app.scroll_from_bottom = 0;
             }
         }
         (KeyCode::PageUp, _) => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(page);
+            app.scroll_from_bottom = app
+                .scroll_from_bottom
+                .saturating_add(page)
+                .min(app.last_max_scroll);
         }
         (KeyCode::PageDown, _) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(page);
         }
         (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
+            app.scroll_from_bottom = app
+                .scroll_from_bottom
+                .saturating_add(3)
+                .min(app.last_max_scroll);
         }
         (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
@@ -792,7 +918,7 @@ fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> 
     None
 }
 
-fn draw_ui(frame: &mut Frame<'_>, app: &App) {
+fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     let input_rows = (app.input.lines().count().max(1) + usize::from(app.input.ends_with('\n')))
         .clamp(1, 5) as u16;
@@ -882,7 +1008,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(para, area);
 }
 
-fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let width = area.width.max(20) as usize;
 
@@ -932,21 +1058,27 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
             match block {
                 Block::User(text) => {
                     lines.push(Line::default());
+                    let style = Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD);
+                    let mut segs = text.split('\n');
+                    let first = segs.next().unwrap_or("");
                     lines.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled("λ ", Style::default().fg(C_ACCENT)),
-                        Span::styled(
-                            text.clone(),
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(first.to_string(), style),
                     ]));
+                    for cont in segs {
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(cont.to_string(), style),
+                        ]));
+                    }
                     prev_was_tool = false;
                 }
-                Block::Assistant(md) => {
+                Block::Assistant { lines: cached, .. } => {
                     lines.push(Line::default());
-                    lines.extend(render_markdown_lines(md));
+                    lines.extend(cached.iter().cloned());
                     prev_was_tool = false;
                 }
                 Block::Tool {
@@ -1031,11 +1163,19 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 }
                 Block::Note { glyph, color, text } => {
                     lines.push(Line::default());
+                    let mut segs = text.split('\n');
+                    let first = segs.next().unwrap_or("");
                     lines.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled(*glyph, Style::default().fg(*color)),
-                        Span::styled(format!(" {text}"), Style::default().fg(C_MUTED)),
+                        Span::styled(format!(" {first}"), Style::default().fg(C_MUTED)),
                     ]));
+                    for cont in segs {
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(cont.to_string(), Style::default().fg(C_MUTED)),
+                        ]));
+                    }
                     prev_was_tool = false;
                 }
                 Block::Plain(custom) => {
@@ -1064,11 +1204,13 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     lines.push(Line::default());
 
-    let total_visual: usize = lines.iter().map(|l| visual_line_rows(l, width)).sum();
+    let wrap_w = area.width.max(1) as usize;
+    let total_visual: usize = lines.iter().map(|l| wrapped_line_rows(l, wrap_w)).sum();
     let view_h = area.height as usize;
     let max_scroll = total_visual.saturating_sub(view_h);
-    let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll_y = max_scroll.saturating_sub(clamped_from_bottom);
+    app.last_max_scroll = max_scroll;
+    app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
+    let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom);
     let scroll_u16 = u16::try_from(scroll_y).unwrap_or(u16::MAX);
 
     let para = Paragraph::new(lines)
@@ -1137,8 +1279,13 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize
         };
         let visible_text: String = line_text.chars().skip(start_char).take(avail).collect();
         if idx == cursor_line_idx {
-            cursor_x = (prompt_cols + cursor_col_in_line.saturating_sub(start_char))
-                .min(w.saturating_sub(1));
+            let visible_before: String = line_text
+                .chars()
+                .skip(start_char)
+                .take(cursor_col_in_line.saturating_sub(start_char))
+                .collect();
+            let display_col = Span::raw(visible_before).width();
+            cursor_x = (prompt_cols + display_col).min(w.saturating_sub(1));
             cursor_y_offset = 1 + row as u16;
         }
         let mut spans = vec![
@@ -1225,13 +1372,62 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize
     frame.set_cursor_position((area.x + cursor_x as u16, area.y + cursor_y_offset));
 }
 
-fn visual_line_rows(line: &Line<'_>, width: usize) -> usize {
-    let chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-    if chars == 0 || width == 0 {
-        1
-    } else {
-        chars.div_ceil(width)
+fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
+    if width == 0 {
+        return 1;
     }
+    let total_w = line.width();
+    if total_w <= width {
+        return 1;
+    }
+    let mut full = String::with_capacity(line.spans.iter().map(|s| s.content.len()).sum());
+    for s in &line.spans {
+        full.push_str(&s.content);
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut idx = 0usize;
+    let bytes = full.as_bytes();
+    while idx < bytes.len() {
+        let ch = full[idx..].chars().next().unwrap_or(' ');
+        let is_ws = ch.is_whitespace();
+        let start = idx;
+        for c in full[idx..].chars() {
+            if c.is_whitespace() != is_ws {
+                break;
+            }
+            idx += c.len_utf8();
+        }
+        let token = &full[start..idx];
+        let tok_w = Span::raw(token).width();
+        if tok_w == 0 {
+            continue;
+        }
+        if is_ws {
+            if col + tok_w <= width {
+                col += tok_w;
+            } else {
+                rows += 1;
+                col = 0;
+            }
+        } else if col + tok_w <= width {
+            col += tok_w;
+        } else if tok_w <= width {
+            rows += 1;
+            col = tok_w;
+        } else {
+            let mut rem = tok_w;
+            if col > 0 {
+                rows += 1;
+            }
+            while rem > width {
+                rows += 1;
+                rem -= width;
+            }
+            col = rem;
+        }
+    }
+    rows
 }
 
 pub fn render_markdown_lines(md: &str) -> Vec<Line<'static>> {
@@ -1414,6 +1610,8 @@ fn parse_inline_spans(input: &str) -> Vec<Span<'static>> {
 
 enum SlashOutcome {
     Handled,
+    NewSession,
+    Login,
     Exit,
     RunPrompt(String),
 }
@@ -1542,7 +1740,7 @@ async fn handle_slash(
                         Line::from(vec![
                             Span::raw("  "),
                             Span::styled(
-                                format!("{:<24}", &name[..name.len().min(24)]),
+                                format!("{:<24}", name.chars().take(24).collect::<String>()),
                                 Style::default().fg(C_ACCENT),
                             ),
                             Span::styled(
@@ -1609,19 +1807,7 @@ async fn handle_slash(
                 ),
             );
         }
-        "/login" => match agent.store.login_chatgpt(&agent.client, false, false).await {
-            Ok(acct) => {
-                app.push_note(
-                    "✓",
-                    C_SAGE,
-                    format!(
-                        "signed in as {}",
-                        acct.email.as_deref().unwrap_or(&acct.subject)
-                    ),
-                );
-            }
-            Err(err) => app.push_note("✗", C_CORAL, err.to_string()),
-        },
+        "/login" => return Ok(SlashOutcome::Login),
         "/effort" => match args.get(1).copied() {
             None => {
                 app.push_note(
@@ -1662,6 +1848,7 @@ async fn handle_slash(
             app.scroll_from_bottom = 0;
             app.last_turn_s = None;
             app.push_note("✓", C_SAGE, "new session");
+            return Ok(SlashOutcome::NewSession);
         }
         _ => {
             let skill_name = head.trim_start_matches('/');
@@ -2191,7 +2378,7 @@ fn hydrate_blocks_from_items(items: &[serde_json::Value]) -> Vec<Block> {
                 let raw = extract_item_text(item);
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    blocks.push(Block::Assistant(trimmed.to_string()));
+                    blocks.push(Block::assistant(trimmed.to_string()));
                 }
             }
             _ => {}
@@ -2407,9 +2594,18 @@ fn load_history(path: &Path) -> Vec<String> {
         .ok()
         .map(|s| {
             s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
+                .filter_map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    if trimmed.starts_with('"')
+                        && let Ok(decoded) = serde_json::from_str::<String>(trimmed)
+                    {
+                        return (!decoded.trim().is_empty()).then_some(decoded);
+                    }
+                    Some(trimmed.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -2419,8 +2615,10 @@ fn append_history(path: &Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{line}");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path)
+        && let Ok(encoded) = serde_json::to_string(line)
+    {
+        let _ = writeln!(f, "{encoded}");
     }
 }
 
@@ -2617,6 +2815,147 @@ mod tests {
         let blocks = hydrate_blocks_from_items(&items);
         assert_eq!(blocks.len(), 2);
         assert!(matches!(&blocks[0], Block::User(s) if s == "fix the bug"));
-        assert!(matches!(&blocks[1], Block::Assistant(s) if s == "Fixed in main.rs."));
+        assert!(matches!(&blocks[1], Block::Assistant { text, .. } if text == "Fixed in main.rs."));
+    }
+
+    fn dummy_app() -> App {
+        App {
+            blocks: Vec::new(),
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            scroll_from_bottom: 0,
+            last_max_scroll: 0,
+            pending_prompts: VecDeque::new(),
+            verbose: false,
+            last_turn_s: None,
+            last_models: Vec::new(),
+            slash_candidates: Vec::new(),
+            header: HeaderSnapshot {
+                model: "gpt-6-astra".into(),
+                effort: "medium".into(),
+                dir: "~/repo".into(),
+                branch: Some("main".into()),
+                auth_label: "api key".into(),
+                tools: "bash".into(),
+                active_plugins: 0,
+                custom_prompt: false,
+                sandbox: false,
+                turn: 0,
+                last_context_tokens: 0,
+                context_window: None,
+                input_tokens: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+                cost_known: true,
+            },
+            spinner_tick: 0,
+            last_ctrl_c: None,
+            running: None,
+            should_quit: false,
+        }
+    }
+
+    #[test]
+    fn delete_word_back_handles_multibyte_unicode_whitespace() {
+        let mut app = dummy_app();
+        // U+00A0 (2-byte NBSP) and U+3000 (3-byte ideographic space) must never panic.
+        app.input = "hello\u{00A0}world".into();
+        app.cursor = app.input.len();
+        app.delete_word_back();
+        assert_eq!(app.input, "hello\u{00A0}");
+
+        app.input = "alpha\u{3000}beta".into();
+        app.cursor = app.input.len();
+        app.delete_word_back();
+        assert_eq!(app.input, "alpha\u{3000}");
+    }
+
+    #[test]
+    fn history_roundtrips_multiline_prompts_and_loads_legacy_plain_lines() {
+        let tmp = std::env::temp_dir().join(format!("neo-hist-test-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        fs::write(&tmp, "legacy plain entry\n").unwrap();
+        append_history(&tmp, "line one\nline two\nline three");
+        append_history(&tmp, "second \"quoted\" prompt");
+        let loaded = load_history(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            loaded,
+            vec![
+                "legacy plain entry",
+                "line one\nline two\nline three",
+                "second \"quoted\" prompt"
+            ]
+        );
+    }
+
+    #[test]
+    fn tui_renders_multiline_user_exact_word_wrap_scroll_and_wide_char_cursor() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = dummy_app();
+        app.blocks
+            .push(Block::User("first line\nsecond line".into()));
+        // Long word-wrapped paragraph ending with a sentinel that must not be clipped at the bottom.
+        let long_prose = format!("{} BOTTOM_SENTINEL", "wordwrappingtest ".repeat(30));
+        app.blocks.push(Block::assistant(long_prose));
+
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..12)
+            .map(|y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("BOTTOM_SENTINEL"),
+            "bottom sentinel was clipped by wrap undercount:\n{screen}"
+        );
+        assert!(app.last_max_scroll > 0);
+
+        // Overscroll via PageUp must clamp to last_max_scroll (no dead-zone debt).
+        for _ in 0..25 {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+                12,
+            );
+        }
+        assert_eq!(app.scroll_from_bottom, app.last_max_scroll);
+
+        // Scroll to top and confirm multi-line User prompt renders on two separate rows.
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let top_buf = terminal.backend().buffer();
+        let top_rows: Vec<String> = (0..12)
+            .map(|y| {
+                (0..40)
+                    .map(|x| top_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let r1 = top_rows.iter().position(|r| r.contains("first line"));
+        let r2 = top_rows.iter().position(|r| r.contains("second line"));
+        assert!(
+            r1.is_some() && r2.is_some() && r1 != r2,
+            "multi-line user prompt was smashed: {top_rows:?}"
+        );
+
+        // Wide characters (2 cols each) in composer must place cursor at display width, not char count.
+        app.input = "你好ab".into();
+        app.cursor = app.input.len();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        // prompt_cols (4: "  λ ") + width("你好") (4) + width("ab") (2) = 10
+        assert_eq!(cursor.x, 10);
+
+        // Cancelling a turn clears queued pending_prompts.
+        app.pending_prompts.push_back("queued 1".into());
+        app.pending_prompts.push_back("queued 2".into());
+        cancel_running_turn(&mut app);
+        assert!(app.pending_prompts.is_empty());
     }
 }
