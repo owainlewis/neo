@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -106,19 +107,31 @@ pub async fn run_bash(
     }
 
     if let Some(hook) = &opts.pre_bash_hook {
+        let mut hook_env = filtered_env(&opts.allow_env, &opts.session_dir, &opts.neo_bin);
+        hook_env.insert("NEO_BASH_COMMAND".into(), command.to_string());
         let mut hook_cmd = Command::new("sh");
         hook_cmd
             .args(["-c", hook])
             .current_dir(&opts.workdir)
-            .env("NEO_BASH_COMMAND", command)
+            .env_clear()
+            .envs(&hook_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
         let mut hook_child = hook_cmd.spawn()?;
         let hook_pid = hook_child.id();
-        let hook_status = tokio::select! {
-            res = hook_child.wait() => res?,
+        let hook_stdout = hook_child.stdout.take();
+        let hook_stderr = hook_child.stderr.take();
+        let (hook_status, out_buf, err_buf) = tokio::select! {
+            res = async {
+                let (status, out, err) = tokio::join!(
+                    hook_child.wait(),
+                    drain_pipe_bounded(hook_stdout, 64 * 1024),
+                    drain_pipe_bounded(hook_stderr, 64 * 1024),
+                );
+                status.map(|s| (s, out, err))
+            } => res?,
             _ = tokio::time::sleep(Duration::from_secs(15)) => {
                 kill_group(hook_pid);
                 let _ = hook_child.wait().await;
@@ -137,16 +150,6 @@ pub async fn run_bash(
             }
         };
         if !hook_status.success() {
-            let mut err_buf = Vec::new();
-            if let Some(mut se) = hook_child.stderr.take() {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut se, &mut err_buf).await;
-            }
-            let mut out_buf = Vec::new();
-            if err_buf.is_empty()
-                && let Some(mut so) = hook_child.stdout.take()
-            {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut so, &mut out_buf).await;
-            }
             let reason = if !err_buf.is_empty() {
                 String::from_utf8_lossy(&err_buf).trim().to_string()
             } else {
@@ -347,6 +350,26 @@ fn build_shell_command(opts: &BashOptions, command: &str) -> Result<Command> {
         cmd.args(["bash", "-c", command]);
         Ok(cmd)
     }
+}
+
+async fn drain_pipe_bounded<R: AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> Vec<u8> {
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = n.min(limit - kept.len());
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+        }
+    }
+    kept
 }
 
 #[cfg(target_os = "macos")]

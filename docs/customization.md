@@ -150,7 +150,7 @@ Both stdio (`command`, `args`, `env`) and streamable HTTP (`url`, `headers`) tra
 
 ## 6. `pre_bash_hook`
 
-Set `pre_bash_hook` in `~/.neo/config.json` (or a plugin) to an executable path. Before each `bash` command runs, Neo pipes JSON (`{"command":"...","workdir":"..."}`) to stdin with a 15-second timeout. Exit `0` allows execution; any non-zero exit blocks the command and returns stdout/stderr to the model.
+Set `pre_bash_hook` in `~/.neo/config.json` (or a plugin) to an executable path or shell command. Before each `bash` command runs, Neo executes `sh -c <hook>` in `workdir` with secret environment variables scrubbed, stdin closed (`/dev/null`), `NEO_BASH_COMMAND` set to the command string, and a 15-second timeout. Exit `0` allows execution; any non-zero exit blocks the command and returns stderr (or stdout if stderr is empty) to the model.
 
 ## 7. Global Config Reference (`~/.neo/config.json`)
 
@@ -162,12 +162,14 @@ Set `pre_bash_hook` in `~/.neo/config.json` (or a plugin) to an executable path.
   "api_key_env": "OPENAI_API_KEY",
   "auth": "auto",
   "reasoning_effort": "medium",
+  "max_output_tokens": null,
   "bash_timeout_s": 120,
   "tool_output_max_chars": 40000,
   "image_max_bytes": 4000000,
   "status_line": true,
   "max_turns": 200,
   "max_cost_usd": null,
+  "context_window": null,
   "sandbox": false,
   "tools": ["bash"],
   "disabled_plugins": [],
