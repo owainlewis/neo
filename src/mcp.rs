@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::providers::SseParser;
@@ -76,16 +79,57 @@ async fn stdio_rpc(
     cmd.args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
     for (k, v) in &spec.env {
         cmd.env(k, expand_env(v));
     }
 
     let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stderr_task = child.stderr.take().map(|mut se| {
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match se.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if kept.len() < 4096 {
+                            let take = n.min(4096 - kept.len());
+                            kept.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&kept).trim().to_string()
+        })
+    });
+
     let res = stdio_exchange(&mut child, method, params).await;
+    if let Some(raw) = pid
+        && let Ok(pgid) = i32::try_from(raw)
+    {
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
-    res
+    let stderr_text = match stderr_task {
+        Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    match res {
+        Ok(val) => Ok(val),
+        Err(err) if !stderr_text.is_empty() => {
+            Err(NeoError::Message(format!("{err} (stderr: {stderr_text})")))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn stdio_exchange(
@@ -167,7 +211,8 @@ async fn read_response(
 
 async fn http_rpc(url: &str, spec: &McpServerConfig, method: &str, params: Value) -> Result<Value> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
 
     let init_payload = json!({
@@ -180,10 +225,20 @@ async fn http_rpc(url: &str, spec: &McpServerConfig, method: &str, params: Value
             "clientInfo": { "name": "neo", "version": crate::VERSION }
         }
     });
-    let (_, session_id) = http_post(&client, url, spec, None, &init_payload, Some(1)).await?;
+    let (_, session_id) =
+        http_post(&client, url, spec, None, false, &init_payload, Some(1)).await?;
 
     let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    let _ = http_post(&client, url, spec, session_id.as_deref(), &notif, None).await;
+    let _ = http_post(
+        &client,
+        url,
+        spec,
+        session_id.as_deref(),
+        true,
+        &notif,
+        None,
+    )
+    .await;
 
     let call_payload = json!({
         "jsonrpc": "2.0",
@@ -196,6 +251,7 @@ async fn http_rpc(url: &str, spec: &McpServerConfig, method: &str, params: Value
         url,
         spec,
         session_id.as_deref(),
+        true,
         &call_payload,
         Some(2),
     )
@@ -208,56 +264,111 @@ async fn http_post(
     url: &str,
     spec: &McpServerConfig,
     session_id: Option<&str>,
+    send_protocol_version: bool,
     payload: &Value,
     expect_id: Option<u64>,
 ) -> Result<(Value, Option<String>)> {
-    let mut req = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .json(payload);
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    for (k, v) in &spec.headers {
-        req = req.header(k, expand_env(v));
-    }
-    let resp = req.send().await?;
-    let status = resp.status();
-    let new_sid = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let body = resp.text().await?;
-    if !status.is_success() {
-        return Err(NeoError::Message(format!(
-            "MCP HTTP {}: {body}",
-            status.as_u16()
-        )));
-    }
-    let Some(id) = expect_id else {
-        return Ok((Value::Null, new_sid));
+    let fut = async {
+        let mut req = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .json(payload);
+        if send_protocol_version {
+            req = req.header("MCP-Protocol-Version", MCP_PROTOCOL);
+        }
+        if let Some(sid) = session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        for (k, v) in &spec.headers {
+            req = req.header(k, expand_env(v));
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let new_sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(NeoError::Message(format!(
+                "MCP HTTP {}: {body}",
+                status.as_u16()
+            )));
+        }
+        let Some(id) = expect_id else {
+            return Ok((Value::Null, new_sid));
+        };
+
+        let parsed: Value = if is_sse {
+            let mut sse = SseParser::new();
+            let mut stream = resp.bytes_stream();
+            let mut found = None;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk?;
+                for (_, data) in sse.push(&bytes) {
+                    if let Ok(v) = serde_json::from_str::<Value>(data.trim())
+                        && v.get("id").and_then(Value::as_u64) == Some(id)
+                    {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_none() {
+                for (_, data) in sse.finish() {
+                    if let Ok(v) = serde_json::from_str::<Value>(data.trim())
+                        && v.get("id").and_then(Value::as_u64) == Some(id)
+                    {
+                        found = Some(v);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                NeoError::Message(format!(
+                    "MCP SSE stream ended without a response for id {id}"
+                ))
+            })?
+        } else {
+            let body = resp.text().await?;
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                v
+            } else {
+                let mut sse = SseParser::new();
+                let mut events = sse.push(body.as_bytes());
+                events.extend(sse.finish());
+                events
+                    .into_iter()
+                    .filter_map(|(_, d)| serde_json::from_str::<Value>(d.trim()).ok())
+                    .find(|v| v.get("id").and_then(Value::as_u64) == Some(id))
+                    .ok_or_else(|| {
+                        NeoError::Message(format!("unreadable MCP SSE response: {body}"))
+                    })?
+            }
+        };
+
+        if let Some(err) = parsed.get("error") {
+            return Err(NeoError::Message(format!("MCP error: {err}")));
+        }
+        Ok((
+            parsed.get("result").cloned().unwrap_or(Value::Null),
+            new_sid,
+        ))
     };
-    let parsed: Value = if let Ok(v) = serde_json::from_str::<Value>(&body) {
-        v
-    } else {
-        let mut sse = SseParser::new();
-        let mut events = sse.push(body.as_bytes());
-        events.extend(sse.finish());
-        events
-            .into_iter()
-            .filter_map(|(_, d)| serde_json::from_str::<Value>(d.trim()).ok())
-            .find(|v| v.get("id").and_then(Value::as_u64) == Some(id))
-            .ok_or_else(|| NeoError::Message(format!("unreadable MCP SSE response: {body}")))?
-    };
-    if let Some(err) = parsed.get("error") {
-        return Err(NeoError::Message(format!("MCP error: {err}")));
-    }
-    Ok((
-        parsed.get("result").cloned().unwrap_or(Value::Null),
-        new_sid,
-    ))
+    tokio::time::timeout(Duration::from_secs(60), fut)
+        .await
+        .map_err(|_| NeoError::Message("MCP HTTP server timed out".into()))?
 }
 
 pub fn expand_env(input: &str) -> String {

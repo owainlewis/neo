@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::agent::{Agent, AgentEvent};
@@ -20,8 +21,10 @@ struct SessionEntry {
 pub async fn run_stdio(home: PathBuf, base_cfg: Config) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut sessions: BTreeMap<String, SessionEntry> = BTreeMap::new();
+    let mut tasks: JoinSet<()> = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
+        while tasks.try_join_next().is_some() {}
         if line.trim().is_empty() {
             continue;
         }
@@ -111,16 +114,26 @@ pub async fn run_stdio(home: PathBuf, base_cfg: Config) -> Result<()> {
                 let sid_owned = sid.to_string();
 
                 let (tx, mut rx) = watch::channel(false);
-                *cancel_slot.lock().await = Some(tx);
+                {
+                    let mut slot = cancel_slot.lock().await;
+                    if slot.is_some() {
+                        write_error(&id, -32002, "session already has a prompt in progress")?;
+                        continue;
+                    }
+                    *slot = Some(tx);
+                }
 
-                // Run prompt in a spawned task so stdin continues accepting `session/cancel`.
-                tokio::spawn(async move {
+                // Run prompt in a tracked task so stdin continues accepting `session/cancel`
+                // and half-closed clients still receive in-flight completions on EOF.
+                tasks.spawn(async move {
                     let mut agent = agent_arc.lock().await;
                     let trusted = is_trusted_dir(&home_clone, &agent.cfg.workdir);
                     let mut active_tool: Option<String> = None;
+                    let mut saw_text_delta = false;
 
                     let mut on_event = |ev: AgentEvent| match ev {
                         AgentEvent::TextDelta(t) => {
+                            saw_text_delta = true;
                             let _ = write_update(
                                 &sid_owned,
                                 json!({
@@ -212,11 +225,16 @@ pub async fn run_stdio(home: PathBuf, base_cfg: Config) -> Result<()> {
                     *cancel_slot.lock().await = None;
                     match res {
                         Ok(turn) => {
-                            let stop = if turn.status == "done" {
-                                "end_turn"
-                            } else {
-                                "cancelled"
-                            };
+                            if !saw_text_delta && !turn.reply.is_empty() {
+                                let _ = write_update(
+                                    &sid_owned,
+                                    json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": turn.reply }
+                                    }),
+                                );
+                            }
+                            let stop = map_stop_reason(&turn.status);
                             let _ = write_rpc(&json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -243,7 +261,18 @@ pub async fn run_stdio(home: PathBuf, base_cfg: Config) -> Result<()> {
             }
         }
     }
+    while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+fn map_stop_reason(status: &str) -> &'static str {
+    match status {
+        "done" => "end_turn",
+        "stopped_max_turns" => "max_turn_requests",
+        "stopped_refusal" => "refusal",
+        "stopped_max_cost" | "stopped_usage_limit" => "max_tokens",
+        _ => "cancelled",
+    }
 }
 
 fn extract_prompt_text(prompt: Option<&Value>) -> String {
