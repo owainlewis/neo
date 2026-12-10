@@ -43,6 +43,27 @@ pub fn append_tool_results(items: &mut Vec<Value>, results: &[(String, String)])
 }
 
 pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
+    let mut known_calls = std::collections::BTreeSet::new();
+    for item in items.iter() {
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = item.get("call_id").and_then(Value::as_str)
+        {
+            known_calls.insert(id.to_string());
+        }
+    }
+
+    let before = items.len();
+    items.retain(|item| {
+        if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            item.get("call_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| known_calls.contains(id))
+        } else {
+            true
+        }
+    });
+    let mut fixed = before - items.len();
+
     let mut answered = std::collections::BTreeSet::new();
     for item in items.iter() {
         if item.get("type").and_then(Value::as_str) == Some("function_call_output")
@@ -51,21 +72,32 @@ pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
             answered.insert(id.to_string());
         }
     }
-    let missing: Vec<String> = items
-        .iter()
-        .filter(|it| it.get("type").and_then(Value::as_str) == Some("function_call"))
-        .filter_map(|it| it.get("call_id").and_then(Value::as_str))
-        .filter(|id| !answered.contains(*id))
-        .map(ToString::to_string)
-        .collect();
-    for id in &missing {
-        items.push(json!({
-            "type": "function_call_output",
-            "call_id": id,
-            "output": error_text
-        }));
+
+    let mut i = 0;
+    while i < items.len() {
+        if items[i].get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = items[i]
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            && !answered.contains(&id)
+        {
+            answered.insert(id.clone());
+            items.insert(
+                i + 1,
+                json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": error_text
+                }),
+            );
+            fixed += 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
-    missing.len()
+    fixed
 }
 
 pub fn strip_reasoning(items: &mut Vec<Value>) -> usize {
@@ -256,6 +288,7 @@ fn handle_event(
             let code = err_val
                 .get("code")
                 .and_then(Value::as_str)
+                .or_else(|| err_val.get("type").and_then(Value::as_str))
                 .map(ToString::to_string);
             let status = if code.as_deref() == Some("subscription_sharing_usage_limit_exceeded") {
                 429

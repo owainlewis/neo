@@ -48,6 +48,42 @@ pub fn append_tool_results(items: &mut Vec<Value>, results: &[(String, String)])
 }
 
 pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
+    let mut known_calls = BTreeSet::new();
+    for item in items.iter() {
+        if let Some(arr) = item.get("content").and_then(Value::as_array) {
+            for b in arr {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                {
+                    known_calls.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    let mut fixed = 0usize;
+    let mut keep = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        if let Some(arr) = item.get_mut("content").and_then(Value::as_array_mut) {
+            let before = arr.len();
+            arr.retain(|b| {
+                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    b.get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| known_calls.contains(id))
+                } else {
+                    true
+                }
+            });
+            fixed += before - arr.len();
+            if arr.is_empty() && before > 0 {
+                continue;
+            }
+        }
+        keep.push(item);
+    }
+    *items = keep;
+
     let mut answered = BTreeSet::new();
     for item in items.iter() {
         if let Some(arr) = item.get("content").and_then(Value::as_array) {
@@ -60,22 +96,50 @@ pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
             }
         }
     }
-    let mut missing = Vec::new();
-    for item in items.iter() {
-        if let Some(arr) = item.get("content").and_then(Value::as_array) {
-            for b in arr {
-                if b.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && let Some(id) = b.get("id").and_then(Value::as_str)
-                    && !answered.contains(id)
-                {
-                    missing.push((id.to_string(), error_text.to_string()));
-                }
+
+    let mut i = 0;
+    while i < items.len() {
+        let missing_ids: Vec<String> = items[i]
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|b| b.get("id").and_then(Value::as_str))
+                    .filter(|id| !answered.contains(*id))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !missing_ids.is_empty() {
+            let mut synth_blocks = Vec::with_capacity(missing_ids.len());
+            for id in missing_ids {
+                answered.insert(id.clone());
+                synth_blocks.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": error_text
+                }));
+            }
+            fixed += synth_blocks.len();
+
+            // Anthropic requires tool_result blocks at the start of the immediately following user message.
+            if let Some(next) = items.get_mut(i + 1)
+                && next.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(arr) = next.get_mut("content").and_then(Value::as_array_mut)
+            {
+                let mut combined = synth_blocks;
+                combined.append(arr);
+                *arr = combined;
+            } else {
+                items.insert(i + 1, json!({ "role": "user", "content": synth_blocks }));
+                i += 1;
             }
         }
+        i += 1;
     }
-    let count = missing.len();
-    append_tool_results(items, &missing);
-    count
+    fixed
 }
 
 pub fn strip_reasoning(items: &mut [Value]) -> usize {

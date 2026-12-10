@@ -40,6 +40,29 @@ pub fn append_tool_results(items: &mut Vec<Value>, results: &[(String, String)])
 }
 
 pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
+    let mut known_calls = BTreeSet::new();
+    for item in items.iter() {
+        if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+            for c in calls {
+                if let Some(id) = c.get("id").and_then(Value::as_str) {
+                    known_calls.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    let before = items.len();
+    items.retain(|item| {
+        if item.get("role").and_then(Value::as_str) == Some("tool") {
+            item.get("tool_call_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| known_calls.contains(id))
+        } else {
+            true
+        }
+    });
+    let mut fixed = before - items.len();
+
     let mut answered = BTreeSet::new();
     for item in items.iter() {
         if item.get("role").and_then(Value::as_str) == Some("tool")
@@ -48,21 +71,48 @@ pub fn repair_tool_pairs(items: &mut Vec<Value>, error_text: &str) -> usize {
             answered.insert(id.to_string());
         }
     }
-    let mut missing = Vec::new();
-    for item in items.iter() {
-        if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
-            for c in calls {
-                if let Some(id) = c.get("id").and_then(Value::as_str)
-                    && !answered.contains(id)
-                {
-                    missing.push((id.to_string(), error_text.to_string()));
-                }
+
+    let mut i = 0;
+    while i < items.len() {
+        let missing_ids: Vec<String> = items[i]
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(|calls| {
+                calls
+                    .iter()
+                    .filter_map(|c| c.get("id").and_then(Value::as_str))
+                    .filter(|id| !answered.contains(*id))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !missing_ids.is_empty() {
+            let mut insert_at = i + 1;
+            while insert_at < items.len()
+                && items[insert_at].get("role").and_then(Value::as_str) == Some("tool")
+            {
+                insert_at += 1;
             }
+            for id in missing_ids {
+                answered.insert(id.clone());
+                items.insert(
+                    insert_at,
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": error_text
+                    }),
+                );
+                insert_at += 1;
+                fixed += 1;
+            }
+            i = insert_at;
+            continue;
         }
+        i += 1;
     }
-    let count = missing.len();
-    append_tool_results(items, &missing);
-    count
+    fixed
 }
 
 pub fn strip_reasoning(items: &mut [Value]) -> usize {
@@ -196,6 +246,7 @@ impl ChatAcc {
                 code: err
                     .get("code")
                     .and_then(Value::as_str)
+                    .or_else(|| err.get("type").and_then(Value::as_str))
                     .map(ToString::to_string),
                 body: serde_json::to_string(err).unwrap_or_else(|_| data.to_string()),
                 retry_after_s: None,
@@ -237,7 +288,9 @@ impl ChatAcc {
                     on_delta(StreamDelta::Text(text.to_string()));
                 }
                 if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
-                    self.refusal = Some(refusal.to_string());
+                    self.refusal
+                        .get_or_insert_with(String::new)
+                        .push_str(refusal);
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {

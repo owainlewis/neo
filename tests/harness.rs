@@ -2412,3 +2412,359 @@ async fn write_atomic_and_auth_store_are_concurrent_and_private() {
         & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn repair_tool_pairs_inserts_in_place_and_prunes_orphans_for_all_providers() {
+    use neo::providers::ProviderKind;
+
+    // 1. Anthropic: missing tool_result before a following user message + orphan tool_result.
+    let mut anth = vec![
+        json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "ls"}}]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "orphan_id", "content": "stale"},
+                {"type": "text", "text": "next prompt"}
+            ]
+        }),
+    ];
+    let fixed_a = ProviderKind::Anthropic.repair_tool_pairs(&mut anth, "[missing]");
+    assert_eq!(fixed_a, 2);
+    assert_eq!(anth.len(), 2);
+    let user_blocks = anth[1]["content"].as_array().unwrap();
+    assert_eq!(user_blocks.len(), 2);
+    assert_eq!(user_blocks[0]["type"], "tool_result");
+    assert_eq!(user_blocks[0]["tool_use_id"], "tu_1");
+    assert_eq!(user_blocks[1]["type"], "text");
+    assert_eq!(
+        ProviderKind::Anthropic.repair_tool_pairs(&mut anth, "[missing]"),
+        0
+    );
+
+    // 2. OpenAI Chat: missing tool reply before a later user message + orphan role=tool.
+    let mut chat = vec![
+        json!({"role": "tool", "tool_call_id": "orphan_chat", "content": "stale"}),
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+        }),
+        json!({"role": "user", "content": "follow up"}),
+    ];
+    let fixed_c = ProviderKind::OpenAiChat.repair_tool_pairs(&mut chat, "[missing]");
+    assert_eq!(fixed_c, 2);
+    assert_eq!(chat.len(), 3);
+    assert_eq!(chat[0]["role"], "assistant");
+    assert_eq!(chat[1]["role"], "tool");
+    assert_eq!(chat[1]["tool_call_id"], "tc_1");
+    assert_eq!(chat[2]["role"], "user");
+    assert_eq!(
+        ProviderKind::OpenAiChat.repair_tool_pairs(&mut chat, "[missing]"),
+        0
+    );
+
+    // 3. OpenAI Responses: orphan function_call_output pruned + missing output inserted immediately after call.
+    let mut resp = vec![
+        json!({"type": "function_call_output", "call_id": "orphan_resp", "output": "stale"}),
+        json!({"type": "function_call", "call_id": "fc_1", "name": "bash", "arguments": "{}"}),
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "later"}]}),
+    ];
+    let fixed_r = ProviderKind::OpenAiResponses.repair_tool_pairs(&mut resp, "[missing]");
+    assert_eq!(fixed_r, 2);
+    assert_eq!(resp.len(), 3);
+    assert_eq!(resp[0]["type"], "function_call");
+    assert_eq!(resp[1]["type"], "function_call_output");
+    assert_eq!(resp[1]["call_id"], "fc_1");
+    assert_eq!(resp[2]["type"], "message");
+    assert_eq!(
+        ProviderKind::OpenAiResponses.repair_tool_pairs(&mut resp, "[missing]"),
+        0
+    );
+}
+
+#[test]
+fn switch_model_updates_provider_defaults_between_openai_chat_backends() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let mut cfg = Config {
+        workdir,
+        ..Config::default()
+    };
+    cfg.apply_provider_defaults("gemini");
+    cfg.model = "gemini-3-pro".into();
+    let sdir = new_session_dir(&home).unwrap();
+    let mut agent = Agent::open(home, sdir, cfg).unwrap();
+
+    let converted = agent
+        .switch_model("deepseek-v4-pro".into(), Some("openrouter"))
+        .unwrap();
+    assert!(!converted);
+    assert_eq!(agent.cfg.api_base, "https://openrouter.ai/api/v1");
+    assert_eq!(agent.cfg.api_key_env, "OPENROUTER_API_KEY");
+    assert_eq!(agent.cfg.model, "deepseek-v4-pro");
+
+    // Switching model without explicit provider preserves the current gateway settings.
+    let converted2 = agent.switch_model("custom-model".into(), None).unwrap();
+    assert!(!converted2);
+    assert_eq!(agent.cfg.api_base, "https://openrouter.ai/api/v1");
+    assert_eq!(agent.cfg.api_key_env, "OPENROUTER_API_KEY");
+}
+
+#[tokio::test]
+async fn sse_error_type_fallback_and_streamed_refusal_concatenation() {
+    // 1. OpenAI Responses SSE error with `"code": null` and `"type": "server_error"` retries cleanly.
+    let err_sse = sse(
+        "error",
+        json!({"type": "error", "error": {"type": "server_error", "code": null, "message": "temporary"}}),
+    );
+    let ok_sse = [
+        sse(
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "delta": "recovered"}),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "recovered"}]}}),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 5, "output_tokens": 2, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+    let (base, reqs) = spawn_mock_server(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: err_sse,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: ok_sse,
+        },
+    ])
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    AuthStore::new(home.clone())
+        .set_api_key("OPENAI_API_KEY", Some("sk-test"))
+        .unwrap();
+    let cfg = Config {
+        provider: "openai-responses".into(),
+        model: "gpt-6-astra".into(),
+        api_base: base,
+        auth: "api_key".into(),
+        workdir: workdir.clone(),
+        ..Config::default()
+    };
+    let sdir = new_session_dir(&home).unwrap();
+    let mut agent = Agent::open(home.clone(), sdir, cfg).unwrap();
+    let (_tx, mut rx) = watch::channel(false);
+    let turn = agent
+        .submit("hello", false, &[], &mut |_| {}, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "done");
+    assert_eq!(turn.reply, "recovered");
+    assert_eq!(reqs.lock().unwrap().len(), 2);
+
+    // 2. OpenAI Chat streamed refusal concatenates all chunks instead of keeping only the last token.
+    let refusal_body = [
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot \"}}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"comply \"}}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"with that.\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ]
+    .concat();
+    let (chat_base, _) = spawn_mock_server(vec![MockResponse {
+        status: 200,
+        content_type: "text/event-stream",
+        body: refusal_body,
+    }])
+    .await;
+    let chat_cfg = Config {
+        provider: "openai-chat".into(),
+        model: "gpt-4o".into(),
+        api_base: chat_base,
+        auth: "api_key".into(),
+        workdir,
+        ..Config::default()
+    };
+    let sdir2 = new_session_dir(&home).unwrap();
+    let mut chat_agent = Agent::open(home, sdir2, chat_cfg).unwrap();
+    let turn2 = chat_agent
+        .submit("bad request", false, &[], &mut |_| {}, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(turn2.status, "stopped_refusal");
+    assert!(
+        turn2.reply.contains("Cannot comply with that."),
+        "unexpected refusal reply: {}",
+        turn2.reply
+    );
+}
+
+#[tokio::test]
+async fn subagent_cancellation_rolls_up_usage_and_emits_end_event() {
+    let parent_call = [
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "sub_fast",
+                    "name": "subagent",
+                    "arguments": r#"{"prompt":"fast task","description":"fast"}"#
+                }
+            }),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "sub_slow",
+                    "name": "subagent",
+                    "arguments": r#"{"prompt":"slow task","description":"slow"}"#
+                }
+            }),
+        ),
+        sse(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "model": "gpt-6-astra",
+                    "usage": {"input_tokens": 50, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 0}}
+                }
+            }),
+        ),
+    ]
+    .concat();
+    let fast_reply = [
+        sse(
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "delta": "fast done"}),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "fast done"}]}}),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 300, "output_tokens": 40, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+    let slow_bash_call = [
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "slow_bash",
+                    "name": "bash",
+                    "arguments": r#"{"command":"sleep 15"}"#
+                }
+            }),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+
+    let (base, _) = spawn_mock_server(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: parent_call,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: fast_reply,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: slow_bash_call,
+        },
+    ])
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    AuthStore::new(home.clone())
+        .set_api_key("OPENAI_API_KEY", Some("sk-test"))
+        .unwrap();
+    let cfg = Config {
+        provider: "openai-responses".into(),
+        model: "gpt-6-astra".into(),
+        api_base: base,
+        auth: "api_key".into(),
+        tools: vec!["bash".into(), "subagent".into()],
+        workdir,
+        ..Config::default()
+    };
+    let sdir = new_session_dir(&home).unwrap();
+    let mut agent = Agent::open(home, sdir, cfg).unwrap();
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let mut subagent_ends = 0usize;
+    let err = agent
+        .submit(
+            "run both",
+            false,
+            &[],
+            &mut |ev| {
+                if matches!(ev, AgentEvent::SubagentEnd { .. }) {
+                    subagent_ends += 1;
+                }
+            },
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, neo::NeoError::Cancelled));
+    assert_eq!(subagent_ends, 2, "SubagentEnd must fire even on cancel");
+    assert!(
+        agent.meta.input_tokens >= 350,
+        "child tokens must roll up before returning Cancelled, got {}",
+        agent.meta.input_tokens
+    );
+    // Transcript must have balanced function_call and function_call_output entries after cancel.
+    assert_eq!(
+        agent
+            .provider()
+            .repair_tool_pairs(&mut agent.items.clone(), "[check]"),
+        0
+    );
+}
