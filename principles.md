@@ -86,15 +86,16 @@ Use these pillars to prioritize high-leverage work in descending impact order:
 
 ## 5. RSI Pull Request Protocol
 
-Every PR created by an autonomous RSI loop must:
+Every PR created by an autonomous RSI loop follows [WORKFLOW.md](WORKFLOW.md) and must:
 
-1. Branch from up-to-date `main` using `rsi/<short-kebab-slug>`.
+1. Branch from up-to-date `origin/main` using `rsi/<short-kebab-slug>`.
 2. Carry the GitHub label `RSI` (create it once if missing).
 3. Include a concise PR description with:
    - **Problem:** concrete user or engineering issue observed.
-   - **Change:** minimal summary of what changed and why.
-   - **Proof:** exact commands run, new/updated tests, and before/after measurements when relevant.
+   - **Changes:** minimal summary of what changed and why.
+   - **Verification:** exact commands run (`./check.sh --full`), new/updated tests, and `RSI_METRICS` (with before/after measurements when relevant).
+   - **Risks:** edge cases, trade-offs, or rollback notes.
    - **Principles check:** confirmation that no `MISSION.md` non-goal or Anti-Fluff rule was violated.
-4. Pass an explicit self-review of `git diff main...HEAD` against Section 3 before pushing.
+4. Pass a fresh read-only subagent review of `git diff origin/main...HEAD` against Section 3 and `WORKFLOW.md` before pushing.
 5. Wait for all GitHub Actions checks (`macos-latest` and `ubuntu-latest`) to pass, then squash-merge cleanly and delete the branch.
 6. Never push directly to `main`, never force-push shared history, and never merge a PR with failing or pending required checks.

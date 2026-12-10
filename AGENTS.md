@@ -16,7 +16,7 @@ Neo is a minimal, fast coding agent written in Rust (`src/`):
 
 Rules:
 
-- Use Machinist (`machinist` MCP `run_job` on `owainlewis/neo`) to build code changes into pull requests rather than making direct ad-hoc edits on `main`. Note: GitHub App pushes cannot modify `.github/workflows/*.yml` without `workflows` permission; apply those patches with user `gh` credentials.
+- Follow `WORKFLOW.md` and `principles.md` for all code changes and RSI loops: branch from `origin/main`, pass local Code Mode checks (`./check.sh --full`), run a fresh read-only subagent review on `git diff origin/main...HEAD`, open a PR (label `RSI` for autonomous RSI loops), and wait for green macOS and Linux CI before merging. Never push directly to `main`.
 - Keep `bash` as the sole default tool (`subagent` is opt-in via config or plugins). Never add file-edit/read/grep/todo/plan tools, embedded JS/WASM plugin VMs, automatic compaction, progress reminders, or approval prompts.
 - Keep the single crate compact (`< 10 MB` stripped binary, `< 10 ms` startup), `#![forbid(unsafe_code)]`, cross-platform on macOS and Linux, and free of `unwrap`/`expect`/`panic!` outside tests.
 - Never call live LLM APIs from tests; use local mock HTTP/SSE servers.
@@ -24,7 +24,6 @@ Rules:
 Always verify before finishing:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./check.sh         # fast local Code Mode verification (or `just check`)
+./check.sh --full  # full RSI gate with release budgets and metrics (or `just rsi-check`)
 ```
