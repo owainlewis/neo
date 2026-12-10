@@ -2904,3 +2904,376 @@ fn queue_image_view_enforces_size_and_regular_file_bounds() {
     let size_err = queue_image_view(&sdir, &big, 1024).unwrap_err();
     assert!(size_err.to_string().contains("exceeds max size"));
 }
+
+#[tokio::test]
+async fn acp_stdio_lifecycle_busy_guard_cancel_and_half_closed_eof() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let sleep_call_sse = [
+        sse(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "acp_sleep",
+                    "name": "bash",
+                    "arguments": r#"{"command":"sleep 20","description":"sleep"}"#
+                }
+            }),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+    let final_reply_sse = [
+        sse(
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "delta": "acp ok"}),
+        ),
+        sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "acp ok"}]}}),
+        ),
+        sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6-astra", "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}}}),
+        ),
+    ]
+    .concat();
+
+    let (base, _) = spawn_mock_server(vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sleep_call_sse,
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: final_reply_sse,
+        },
+    ])
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let cfg = json!({
+        "provider": "openai-responses",
+        "model": "gpt-6-astra",
+        "api_base": base,
+        "api_key_env": "OPENAI_API_KEY",
+        "auth": "api_key"
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_neo"))
+        .arg("acp")
+        .current_dir(&workdir)
+        .env("NEO_HOME", &home)
+        .env("OPENAI_API_KEY", "sk-acp-test")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    async fn send(stdin: &mut tokio::process::ChildStdin, val: Value) {
+        let mut s = serde_json::to_string(&val).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    // 1. initialize
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await;
+    let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["protocolVersion"], 1);
+
+    // 2. session/new
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": workdir}}),
+    )
+    .await;
+    let created: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+
+    // 3. Start sleeping prompt, send overlapping prompt (expect -32002), then cancel cleanly.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "sleep"}]}}),
+    )
+    .await;
+    // Wait until tool_call notification arrives (meaning prompt #3 is actively executing sleep).
+    loop {
+        let msg: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"] == "tool_call"
+        {
+            break;
+        }
+    }
+
+    // Overlapping prompt must be rejected with -32002 without breaking cancellation.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "overlap"}]}}),
+    )
+    .await;
+    let busy: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(busy["id"], 4);
+    assert_eq!(busy["error"]["code"], -32002);
+
+    // Cancel prompt #3 and confirm prompt #3 finishes with stopReason "cancelled".
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "session/cancel", "params": {"sessionId": sid}}),
+    )
+    .await;
+    let mut got_cancel_ack = false;
+    let mut got_prompt_cancelled = false;
+    while !(got_cancel_ack && got_prompt_cancelled) {
+        let msg: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(5)) {
+            got_cancel_ack = true;
+        } else if msg.get("id") == Some(&json!(3)) {
+            assert_eq!(msg["result"]["stopReason"], "cancelled");
+            got_prompt_cancelled = true;
+        }
+    }
+
+    // 4. Send final prompt and immediately close stdin (half-closed EOF); server must drain and reply.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "say ok"}]}}),
+    )
+    .await;
+    drop(stdin);
+
+    let mut saw_chunk = false;
+    let mut saw_end = false;
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            && msg["params"]["update"]["content"]["text"] == "acp ok"
+        {
+            saw_chunk = true;
+        }
+        if msg.get("id") == Some(&json!(6)) {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            saw_end = true;
+        }
+    }
+    assert!(saw_chunk && saw_end);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn mcp_streamable_http_open_sse_protocol_header_and_stdio_stderr() {
+    // 1. Custom HTTP MCP server that checks MCP-Protocol-Version and keeps SSE stream open after replying.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+
+    tokio::spawn(async move {
+        for req_idx in 0..3 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_inner = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = find_subslice(&buf, b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..he]);
+                let mut hdrs = BTreeMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                seen_inner.lock().unwrap().push(hdrs);
+
+                if req_idx == 0 {
+                    // initialize -> JSON + Mcp-Session-Id
+                    let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if req_idx == 1 {
+                    // notifications/initialized -> 202 Accepted
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    // tools/list -> open-ended chunked SSE stream (kept open 15s after emitting id=2)
+                    let event1 = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+                    let event2 = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n";
+                    let payload = format!("{event1}{event2}");
+                    let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(chunk.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.mcp_servers.insert(
+        "remote".into(),
+        McpServerConfig {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: BTreeMap::from([("X-Custom".into(), "ok".into())]),
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let out = list_tools(&cfg, "remote").await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "open SSE stream hung instead of returning on matching id: {:?}",
+        started.elapsed()
+    );
+    assert!(out.contains("ping"));
+
+    {
+        let hdrs = seen_headers.lock().unwrap();
+        assert_eq!(hdrs.len(), 3);
+        assert_eq!(
+            hdrs[2].get("mcp-protocol-version").map(String::as_str),
+            Some("2025-06-18")
+        );
+        assert_eq!(
+            hdrs[2].get("mcp-session-id").map(String::as_str),
+            Some("sess-42")
+        );
+        assert_eq!(hdrs[2].get("x-custom").map(String::as_str), Some("ok"));
+    }
+
+    // 2. Stdio MCP startup crash surfaces stderr diagnostics.
+    cfg.mcp_servers.insert(
+        "broken".into(),
+        McpServerConfig {
+            command: Some("sh".into()),
+            args: vec!["-c".into(), "echo 'boom from stderr' >&2; exit 1".into()],
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+        },
+    );
+    let err = list_tools(&cfg, "broken").await.unwrap_err();
+    assert!(
+        err.to_string().contains("boom from stderr"),
+        "expected stderr diagnostic, got: {err}"
+    );
+}
+
+#[test]
+fn linked_git_write_dirs_resolves_from_nested_worktree_subdir() {
+    use neo::bash::linked_git_write_dirs;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Neo")
+            .env("GIT_AUTHOR_EMAIL", "neo@example.com")
+            .env("GIT_COMMITTER_NAME", "Neo")
+            .env("GIT_COMMITTER_EMAIL", "neo@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    run(&repo, &["add", "README.md"]);
+    run(&repo, &["commit", "-m", "init"]);
+    run(
+        &repo,
+        &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+    );
+
+    let nested = wt.join("sub/deep");
+    fs::create_dir_all(&nested).unwrap();
+    let dirs = linked_git_write_dirs(&nested);
+    assert!(
+        dirs.len() >= 2,
+        "expected commondir + worktree gitdir from nested subdir, got: {dirs:?}"
+    );
+    let canon_repo_git = fs::canonicalize(repo.join(".git")).unwrap();
+    assert!(
+        dirs.iter().any(|d| d == &canon_repo_git),
+        "commondir {} missing from {dirs:?}",
+        canon_repo_git.display()
+    );
+}

@@ -254,35 +254,45 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-fn linked_git_write_dirs(workdir: &Path) -> Vec<PathBuf> {
-    let dot_git = workdir.join(".git");
-    let Ok(raw) = fs::read_to_string(&dot_git) else {
-        return Vec::new();
-    };
-    let Some(rel) = raw.trim().strip_prefix("gitdir:").map(str::trim) else {
-        return Vec::new();
-    };
-    let gitdir = if Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        workdir.join(rel)
-    };
-    let mut dirs = Vec::new();
-    if let Ok(canon) = fs::canonicalize(&gitdir) {
-        if let Ok(common_raw) = fs::read_to_string(canon.join("commondir")) {
-            let common_rel = common_raw.trim();
-            let common = if Path::new(common_rel).is_absolute() {
-                PathBuf::from(common_rel)
-            } else {
-                canon.join(common_rel)
-            };
-            if let Ok(common_canon) = fs::canonicalize(common) {
-                dirs.push(common_canon);
-            }
+pub fn linked_git_write_dirs(workdir: &Path) -> Vec<PathBuf> {
+    let start = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    for ancestor in start.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            return Vec::new();
         }
-        dirs.push(canon);
+        if !dot_git.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&dot_git) else {
+            return Vec::new();
+        };
+        let Some(rel) = raw.trim().strip_prefix("gitdir:").map(str::trim) else {
+            return Vec::new();
+        };
+        let gitdir = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            ancestor.join(rel)
+        };
+        let mut dirs = Vec::new();
+        if let Ok(canon) = fs::canonicalize(&gitdir) {
+            if let Ok(common_raw) = fs::read_to_string(canon.join("commondir")) {
+                let common_rel = common_raw.trim();
+                let common = if Path::new(common_rel).is_absolute() {
+                    PathBuf::from(common_rel)
+                } else {
+                    canon.join(common_rel)
+                };
+                if let Ok(common_canon) = fs::canonicalize(common) {
+                    dirs.push(common_canon);
+                }
+            }
+            dirs.push(canon);
+        }
+        return dirs;
     }
-    dirs
+    Vec::new()
 }
 
 fn build_shell_command(opts: &BashOptions, command: &str) -> Result<Command> {
@@ -323,8 +333,14 @@ fn build_shell_command(opts: &BashOptions, command: &str) -> Result<Command> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let wd = opts.workdir.display().to_string();
-        let sd = opts.session_dir.display().to_string();
+        let wd = fs::canonicalize(&opts.workdir)
+            .unwrap_or_else(|_| opts.workdir.clone())
+            .display()
+            .to_string();
+        let sd = fs::canonicalize(&opts.session_dir)
+            .unwrap_or_else(|_| opts.session_dir.clone())
+            .display()
+            .to_string();
         let mut cmd = Command::new("bwrap");
         cmd.args([
             "--ro-bind",
