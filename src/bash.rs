@@ -209,10 +209,17 @@ pub async fn run_bash(
     };
 
     let duration_s = start.elapsed().as_secs_f64();
-    let raw_text = read_output_bounded(&outfile, 4_000_000)?;
     let prefix = format!("$ {command}\n");
-    let body = raw_text.strip_prefix(&prefix).unwrap_or(&raw_text);
-    let shown = truncate_middle(body, opts.max_output_chars, &outfile);
+    let shown = if let Some(body_bytes) = detect_binary_output(&outfile, prefix.len() as u64)? {
+        format!(
+            "[binary output, {body_bytes} bytes; saved to {}]",
+            outfile.display()
+        )
+    } else {
+        let raw_text = read_output_bounded(&outfile, 4_000_000)?;
+        let body = raw_text.strip_prefix(&prefix).unwrap_or(&raw_text);
+        truncate_middle(body, opts.max_output_chars, &outfile)
+    };
     let exit_code = status.code().unwrap_or(-1);
     let tail = if killed {
         format!("[killed after {timeout}s timeout]")
@@ -391,6 +398,52 @@ async fn drain_pipe_bounded<R: AsyncRead + Unpin>(pipe: Option<R>, limit: usize)
 #[cfg(target_os = "macos")]
 fn escape_sbpl(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn sandbox_write_roots(workdir: &Path, session_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf())];
+    if let Some(sd) = session_dir {
+        roots.push(fs::canonicalize(sd).unwrap_or_else(|_| sd.to_path_buf()));
+    }
+    for dir in linked_git_write_dirs(workdir) {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+fn detect_binary_output(path: &Path, prefix_len: u64) -> Result<Option<u64>> {
+    let mut f = File::open(path)?;
+    let total_len = f.metadata()?.len();
+    let body_len = total_len.saturating_sub(prefix_len);
+    if body_len == 0 {
+        return Ok(None);
+    }
+    f.seek(SeekFrom::Start(prefix_len))?;
+    let sample_len = (body_len as usize).min(8192);
+    let mut sample = vec![0u8; sample_len];
+    let n = f.read(&mut sample)?;
+    sample.truncate(n);
+    if is_binary_bytes(&sample) {
+        Ok(Some(body_len))
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_binary_bytes(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.contains(&0) {
+        return true;
+    }
+    let bad = sample
+        .iter()
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1b | 0x08 | 0x0c))
+        .count();
+    bad * 10 > sample.len() * 3
 }
 
 fn read_output_bounded(path: &Path, max_bytes: usize) -> Result<String> {

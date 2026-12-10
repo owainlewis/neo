@@ -53,7 +53,7 @@ On session start (and whenever `/prompt`, `/plugins`, or `/tools` changes live):
 
 ## Security Boundaries
 
-- **Environment scrubbing:** `bash` strips env vars matching `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*CREDENTIAL*`, `*PRIVATE*`, and `*AUTH*` unless explicitly listed in `allow_env`, and runs non-login `bash -c` so login profiles cannot silently re-export secrets.
+- **Environment scrubbing:** `bash` and `pre_bash_hook` strip env vars matching `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*CREDENTIAL*`, `*PRIVATE*`, and `*AUTH*` unless explicitly listed in `allow_env`, and `bash` runs non-login `bash -c` so login profiles cannot silently re-export secrets. Scrubbing is name-pattern-based and does not hide non-matching env var names or credential files on disk.
 - **Folder trust:** Project instructions (`AGENTS.md` by default, configurable via `agents_file`), `.neo/skills`, and `.neo/plugins` are never loaded until the directory is recorded in `~/.neo/trusted.json` or explicitly trusted for one run with `--trust`. Relative `agents_file` symlinks escaping the workspace are rejected.
 - **Plugin path containment:** Relative paths inside `plugin.json` (`prompt`, `skills_dir`, `pre_bash_hook`) are canonicalized and rejected if they traverse or symlink outside the plugin directory.
-- **OS write sandbox:** `--sandbox` restricts writes to the workdir, session dir, and session-local `TMPDIR` using `sandbox-exec` (macOS) or `bwrap` (Linux).
+- **OS write sandbox:** `--sandbox` restricts filesystem writes to the workdir, session dir, linked git worktree metadata, and session-local `TMPDIR` using `sandbox-exec` (macOS) or `bwrap` (Linux). Reads remain unrestricted so compilers, toolchains, and system libraries work normally.

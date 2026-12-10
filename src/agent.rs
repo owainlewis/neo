@@ -182,7 +182,7 @@ impl Agent {
             }
         }
         agent.load_prompt();
-        if resumed {
+        if resumed && !agent.edited_pending {
             let fixed = agent
                 .provider()
                 .repair_tool_pairs(&mut agent.items, NO_RESULT_MSG);
