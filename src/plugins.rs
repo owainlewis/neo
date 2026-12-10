@@ -134,7 +134,7 @@ impl PluginEntry {
         let rel = self.manifest.pre_bash_hook.as_deref()?;
         let path = resolve_inside_dir(&self.dir, rel)?;
         if path.is_file() {
-            Some(path.display().to_string())
+            Some(shell_single_quote(&path.to_string_lossy()))
         } else {
             None
         }
@@ -320,7 +320,10 @@ fn collect_plugins_from_dir(
     cfg: &Config,
     out: &mut BTreeMap<String, PluginEntry>,
 ) {
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&canon_root) else {
         return;
     };
     for entry in entries.flatten() {
@@ -328,16 +331,67 @@ fn collect_plugins_from_dir(
         if !dir.is_dir() {
             continue;
         }
-        let manifest_path = dir.join("plugin.json");
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canon_dir.starts_with(&canon_root) {
+            let enabled = cfg.is_plugin_enabled(&dir_name);
+            out.insert(
+                dir_name.clone(),
+                PluginEntry {
+                    name: dir_name,
+                    dir,
+                    scope,
+                    enabled,
+                    manifest: PluginManifest::default(),
+                    load_error: Some("plugin directory escapes plugins root".to_string()),
+                },
+            );
+            continue;
+        }
+        let manifest_path = canon_dir.join("plugin.json");
         if !manifest_path.is_file() {
             continue;
         }
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
-        match fs::read_to_string(&manifest_path) {
+        let Ok(canon_manifest) = fs::canonicalize(&manifest_path) else {
+            continue;
+        };
+        if !canon_manifest.starts_with(&canon_dir) {
+            let enabled = cfg.is_plugin_enabled(&dir_name);
+            out.insert(
+                dir_name.clone(),
+                PluginEntry {
+                    name: dir_name,
+                    dir: canon_dir,
+                    scope,
+                    enabled,
+                    manifest: PluginManifest::default(),
+                    load_error: Some("plugin.json escapes plugin directory".to_string()),
+                },
+            );
+            continue;
+        }
+        match fs::read_to_string(&canon_manifest) {
             Ok(raw) => match serde_json::from_str::<PluginManifest>(&raw) {
                 Ok(mut manifest) => {
                     if manifest.name.trim().is_empty() {
-                        manifest.name = dir_name;
+                        manifest.name = dir_name.clone();
+                    }
+                    if let Err(e) = validate_plugin_name(&manifest.name) {
+                        let enabled = cfg.is_plugin_enabled(&dir_name);
+                        out.insert(
+                            dir_name.clone(),
+                            PluginEntry {
+                                name: dir_name,
+                                dir: canon_dir,
+                                scope,
+                                enabled,
+                                manifest: PluginManifest::default(),
+                                load_error: Some(e.to_string()),
+                            },
+                        );
+                        continue;
                     }
                     let name = manifest.name.clone();
                     let enabled = cfg.is_plugin_enabled(&name);
@@ -345,7 +399,7 @@ fn collect_plugins_from_dir(
                         name.clone(),
                         PluginEntry {
                             name,
-                            dir,
+                            dir: canon_dir,
                             scope,
                             enabled,
                             manifest,
@@ -359,7 +413,7 @@ fn collect_plugins_from_dir(
                         dir_name.clone(),
                         PluginEntry {
                             name: dir_name,
-                            dir,
+                            dir: canon_dir,
                             scope,
                             enabled,
                             manifest: PluginManifest::default(),
@@ -374,7 +428,7 @@ fn collect_plugins_from_dir(
                     dir_name.clone(),
                     PluginEntry {
                         name: dir_name,
-                        dir,
+                        dir: canon_dir,
                         scope,
                         enabled,
                         manifest: PluginManifest::default(),
@@ -384,6 +438,20 @@ fn collect_plugins_from_dir(
             }
         }
     }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Resolve a relative path strictly inside `base`, rejecting absolute paths, `..`,

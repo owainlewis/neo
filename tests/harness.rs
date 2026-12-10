@@ -2121,3 +2121,294 @@ fn canonical_agents_file_default_configurable_and_symlink_safe() {
         assert!(resolve_agents_file(&repo, "escape.md").is_none());
     }
 }
+
+#[tokio::test]
+async fn pre_bash_hook_scrubs_secrets_handles_large_output_and_spaces_in_plugin_path() {
+    use neo::plugins::{discover_plugins, effective_pre_bash_hook};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home with spaces");
+    let workdir = tmp.path().join("work with spaces");
+    let session_dir = tmp.path().join("sess");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    fs::create_dir_all(&session_dir).unwrap();
+
+    // 1. Large stderr output (>128 KiB) must drain concurrently without hitting the 15s timeout.
+    let opts = BashOptions {
+        workdir: workdir.clone(),
+        session_dir: session_dir.clone(),
+        neo_bin: "neo".into(),
+        default_timeout_s: 10,
+        max_output_chars: 1000,
+        sandbox: false,
+        allow_env: Vec::new(),
+        pre_bash_hook: Some("head -c 131072 /dev/zero | tr '\\0' 'X' >&2; exit 1".into()),
+    };
+    let (_tx, mut rx) = watch::channel(false);
+    let started = std::time::Instant::now();
+    let res = run_bash(&opts, "echo nope", None, 1, 1, &mut rx)
+        .await
+        .unwrap();
+    assert!(!res.killed, "large hook output deadlocked: {}", res.text);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "hook took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(res.text.contains("blocked by pre_bash hook"));
+
+    // 2. Plugin hook under a path containing spaces must be shell-quoted and receive NEO_BASH_COMMAND.
+    let plugin_dir = workdir.join(".neo/plugins/space-hook");
+    fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
+    let hook_script = plugin_dir.join("hooks/check hook.sh");
+    fs::write(
+        &hook_script,
+        "#!/bin/sh\nif [ \"$NEO_BASH_COMMAND\" = \"forbidden\" ]; then echo 'denied by space hook' >&2; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"name":"space-hook","pre_bash_hook":"hooks/check hook.sh"}"#,
+    )
+    .unwrap();
+    let cfg = Config::default();
+    let plugins = discover_plugins(&home, &workdir, true, &cfg);
+    let resolved_hook = effective_pre_bash_hook(&cfg, &plugins).expect("hook resolved");
+    let space_opts = BashOptions {
+        pre_bash_hook: Some(resolved_hook),
+        ..opts.clone()
+    };
+    let denied = run_bash(&space_opts, "forbidden", None, 1, 2, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(denied.exit_code, 1);
+    assert!(denied.text.contains("denied by space hook"));
+    let allowed = run_bash(&space_opts, "echo ok", None, 1, 3, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(allowed.exit_code, 0);
+    assert!(allowed.text.contains("ok"));
+
+    // 3. Real child neo process scrubs secret env vars before invoking pre_bash_hook.
+    let mock_replies = vec![
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: [
+                sse(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "bash",
+                            "arguments": r#"{"command":"echo ran"}"#
+                        }
+                    }),
+                ),
+                sse(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "model": "gpt-6-astra",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}
+                        }
+                    }),
+                ),
+            ]
+            .concat(),
+        },
+        MockResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: [
+                sse(
+                    "response.output_text.delta",
+                    json!({"type": "response.output_text.delta", "delta": "done"}),
+                ),
+                sse(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+                    }),
+                ),
+                sse(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "model": "gpt-6-astra",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}
+                        }
+                    }),
+                ),
+            ]
+            .concat(),
+        },
+    ];
+    let (base, _reqs) = spawn_mock_server(mock_replies).await;
+    let marker = workdir.join("hook_env.txt");
+    let cfg_json = json!({
+        "provider": "openai-responses",
+        "model": "gpt-6-astra",
+        "api_base": base,
+        "api_key_env": "OPENAI_API_KEY",
+        "auth": "api_key",
+        "pre_bash_hook": format!("printf '%s|%s' \"${{SUPER_SECRET_TOKEN:-}}\" \"${{NEO_BASH_COMMAND:-}}\" > '{}'", marker.display()),
+    });
+    fs::write(
+        home.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_neo");
+    let output = tokio::process::Command::new(bin)
+        .args(["-p", "run echo"])
+        .current_dir(&workdir)
+        .env("NEO_HOME", &home)
+        .env("OPENAI_API_KEY", "sk-test-12345")
+        .env("SUPER_SECRET_TOKEN", "must-not-leak")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "neo -p failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = fs::read_to_string(&marker).unwrap();
+    assert_eq!(recorded, "|echo ran");
+}
+
+#[test]
+fn plugin_and_skill_discovery_block_symlink_escapes_and_bad_names() {
+    use neo::plugins::{active_plugins, discover_plugins, effective_skills};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workdir = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(workdir.join(".neo/skills/escape")).unwrap();
+    fs::create_dir_all(workdir.join(".neo/plugins")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Secret file outside repo/plugin roots.
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "TOP_SECRET_AUTH_MATERIAL").unwrap();
+
+    // Outside directory posing as a plugin.
+    let outside_plugin = outside.join("evil-plugin");
+    fs::create_dir_all(&outside_plugin).unwrap();
+    fs::write(
+        outside_plugin.join("plugin.json"),
+        r#"{"name":"evil-plugin","prompt_append":"EVIL"}"#,
+    )
+    .unwrap();
+
+    // Plugin with invalid XML-injecting name.
+    let bad_name_dir = workdir.join(".neo/plugins/bad-name");
+    fs::create_dir_all(&bad_name_dir).unwrap();
+    fs::write(
+        bad_name_dir.join("plugin.json"),
+        r#"{"name":"bad\"><injected>","prompt_append":"NOPE"}"#,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        // Symlinked SKILL.md escaping .neo/skills.
+        std::os::unix::fs::symlink(&secret, workdir.join(".neo/skills/escape/SKILL.md")).unwrap();
+        // Symlinked plugin dir escaping .neo/plugins.
+        std::os::unix::fs::symlink(&outside_plugin, workdir.join(".neo/plugins/escaped-dir"))
+            .unwrap();
+        // Symlinked plugin.json escaping its plugin dir.
+        let esc_manifest_dir = workdir.join(".neo/plugins/escaped-manifest");
+        fs::create_dir_all(&esc_manifest_dir).unwrap();
+        std::os::unix::fs::symlink(
+            outside_plugin.join("plugin.json"),
+            esc_manifest_dir.join("plugin.json"),
+        )
+        .unwrap();
+    }
+
+    let cfg = Config::default();
+    let skills = effective_skills(&home, &workdir, true, &cfg);
+    assert!(
+        !skills
+            .iter()
+            .any(|s| s.name == "escape" || s.description.contains("TOP_SECRET")),
+        "escaped skill symlink must not load: {skills:?}"
+    );
+
+    let discovered = discover_plugins(&home, &workdir, true, &cfg);
+    let active = active_plugins(&home, &workdir, true, &cfg);
+    assert!(
+        active.is_empty(),
+        "no invalid/escaped plugin should activate: {active:?}"
+    );
+    let bad = discovered
+        .iter()
+        .find(|p| p.name == "bad-name")
+        .expect("bad-name plugin recorded with error");
+    assert!(bad.load_error.is_some());
+    #[cfg(unix)]
+    {
+        let esc_dir = discovered
+            .iter()
+            .find(|p| p.name == "escaped-dir")
+            .expect("escaped-dir recorded with error");
+        assert!(esc_dir.load_error.is_some());
+        let esc_man = discovered
+            .iter()
+            .find(|p| p.name == "escaped-manifest")
+            .expect("escaped-manifest recorded with error");
+        assert!(esc_man.load_error.is_some());
+    }
+}
+
+#[tokio::test]
+async fn write_atomic_and_auth_store_are_concurrent_and_private() {
+    use neo::session::write_atomic;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("state.json");
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let p = target.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            let payload = format!(r#"{{"worker":{i}}}"#);
+            write_atomic(&p, payload.as_bytes())
+        }));
+    }
+    for h in handles {
+        h.await
+            .unwrap()
+            .expect("concurrent write_atomic must not collide");
+    }
+    let final_val: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert!(final_val.get("worker").is_some());
+
+    let auth_home = tmp.path().join("auth-home");
+    let store = AuthStore::new(auth_home.clone());
+    store
+        .set_api_key("OPENAI_API_KEY", Some("sk-unit-test"))
+        .unwrap();
+    let mode = fs::metadata(store.auth_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}

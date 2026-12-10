@@ -145,16 +145,21 @@ fn random_b64url(len: usize) -> Result<String> {
 fn write_private(root: &Path, path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(root)?;
     let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = crate::session::unique_tmp_path(path);
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(())
 }

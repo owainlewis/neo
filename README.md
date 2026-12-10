@@ -118,7 +118,7 @@ Slash commands:
 | --- | --- |
 | `/model [num\|name] [--save]` | Switch model or provider live (converts `transcript.json` automatically) |
 | `/prompt [show\|set\|append\|file\|reset] [--save]` | Inspect or customize the system prompt live |
-| `/tools [enable\|disable <tool>\|save]` | Toggle optional tools |
+| `/tools [enable\|disable <tool>\|save] [--save]` | Toggle optional tools |
 | `/plugins [enable\|disable\|info <name>] [--save]` | Toggle modular plugins live |
 | `/skills` | List skills from user, trusted project, and enabled plugins (`/<skill> [args]` runs one) |
 | `/effort [low\|medium\|high] [--save]` | Set reasoning effort |

@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -260,14 +261,37 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    let tmp = unique_tmp_path(path);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = f.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(".{base}.{}.{seq}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
 }
 
 pub fn new_session_dir(home: &Path) -> Result<PathBuf> {
@@ -592,14 +616,23 @@ pub fn collect_skills_from_dir(
     scope: &'static str,
     out: &mut BTreeMap<String, SkillEntry>,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(canon_root) = fs::canonicalize(dir) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&canon_root) else {
         return;
     };
     for entry in entries.flatten() {
         let skill_md = entry.path().join("SKILL.md");
         if skill_md.is_file() {
+            let Ok(canon_skill) = fs::canonicalize(&skill_md) else {
+                continue;
+            };
+            if !canon_skill.starts_with(&canon_root) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let description = fs::read_to_string(&skill_md)
+            let description = fs::read_to_string(&canon_skill)
                 .ok()
                 .map(|raw| extract_skill_description(&raw))
                 .unwrap_or_default();
@@ -608,7 +641,7 @@ pub fn collect_skills_from_dir(
                 SkillEntry {
                     name,
                     description,
-                    path: skill_md,
+                    path: canon_skill,
                     scope,
                 },
             );
