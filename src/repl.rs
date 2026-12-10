@@ -80,21 +80,37 @@ impl TerminalGuard {
     fn enter(workdir: &Path) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        )?;
-        let name = workdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("neo");
-        let _ = write!(stdout, "\x1b]0;λ neo · {name}\x07");
-        let _ = stdout.flush();
-        let backend = CrosstermBackend::new(stdout);
-        let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        let setup = (|| -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )?;
+            let name = workdir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("neo");
+            let _ = write!(stdout, "\x1b]0;λ neo · {name}\x07");
+            let _ = stdout.flush();
+            let backend = CrosstermBackend::new(stdout);
+            Ok(Terminal::new(backend)?)
+        })();
+        match setup {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(err) => {
+                let mut out = io::stdout();
+                let _ = execute!(
+                    out,
+                    DisableMouseCapture,
+                    DisableBracketedPaste,
+                    LeaveAlternateScreen,
+                    Show
+                );
+                let _ = disable_raw_mode();
+                Err(err)
+            }
+        }
     }
 
     fn suspend(&mut self) -> Result<()> {
@@ -271,6 +287,7 @@ struct App {
     history_idx: Option<usize>,
     scroll_from_bottom: usize,
     last_max_scroll: usize,
+    last_canvas_width: u16,
     pending_prompts: VecDeque<String>,
     verbose: bool,
     last_turn_s: Option<f64>,
@@ -310,6 +327,7 @@ impl App {
             history_idx: None,
             scroll_from_bottom: 0,
             last_max_scroll: 0,
+            last_canvas_width: 0,
             pending_prompts: VecDeque::new(),
             verbose: false,
             last_turn_s: None,
@@ -1266,12 +1284,13 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let total_visual: usize = lines.iter().map(|l| wrapped_line_rows(l, wrap_w)).sum();
     let view_h = area.height as usize;
     let max_scroll = total_visual.saturating_sub(view_h);
-    // Keep the user's visible top line pinned while new output streams below.
-    if app.scroll_from_bottom > 0 && max_scroll > app.last_max_scroll {
-        app.scroll_from_bottom = app
-            .scroll_from_bottom
-            .saturating_add(max_scroll - app.last_max_scroll);
+    // Keep the user's visible top line pinned symmetrically across content growth/shrink
+    // while avoiding bogus shifts when terminal width changes re-wrap earlier lines.
+    if app.scroll_from_bottom > 0 && app.last_canvas_width == area.width {
+        let prev_scroll_y = app.last_max_scroll.saturating_sub(app.scroll_from_bottom);
+        app.scroll_from_bottom = max_scroll.saturating_sub(prev_scroll_y);
     }
+    app.last_canvas_width = area.width;
     app.last_max_scroll = max_scroll;
     app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom);
@@ -1286,8 +1305,13 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize) {
     let w = area.width as usize;
     let scroll_badge = if app.scroll_from_bottom > 0 {
+        let jump_hint = if app.running.is_some() {
+            "Ctrl+End"
+        } else {
+            "Esc"
+        };
         format!(
-            " ↑ {}/{} (Esc to bottom) ",
+            " ↑ {}/{} ({jump_hint} to bottom) ",
             app.scroll_from_bottom,
             app.last_max_scroll.max(app.scroll_from_bottom)
         )
@@ -2917,6 +2941,7 @@ mod tests {
             history_idx: None,
             scroll_from_bottom: 0,
             last_max_scroll: 0,
+            last_canvas_width: 0,
             pending_prompts: VecDeque::new(),
             verbose: false,
             last_turn_s: None,
@@ -3093,6 +3118,14 @@ mod tests {
 
         // Streaming new assistant lines below must keep the visible top line pinned.
         app.push_assistant_delta("\nline-30\nline-31\nline-32\nline-33");
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
+
+        // Grow/shrink of the composer (e.g. Shift+Enter then Backspace) must not ratchet upward.
+        app.insert_char('\n');
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
+        app.backspace();
         terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
         assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
 
