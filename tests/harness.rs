@@ -1035,7 +1035,7 @@ async fn malformed_config_and_explicit_chatgpt_endpoint_guard() {
             "chatgpt",
             "https://evil-gateway.example/v1",
             "OPENAI_API_KEY",
-            false,
+            None,
         )
         .await;
     assert!(res.is_err());
@@ -2767,4 +2767,140 @@ async fn subagent_cancellation_rolls_up_usage_and_emits_end_event() {
             .repair_tool_pairs(&mut agent.items.clone(), "[check]"),
         0
     );
+}
+
+#[tokio::test]
+async fn auth_refresh_dedups_concurrent_401s_fails_closed_on_corrupt_json_and_guards_revocation() {
+    use neo::auth::same_origin;
+
+    // 1. same_origin checks scheme, host, and port strictly.
+    assert!(same_origin(
+        "https://auth.openai.com",
+        "https://auth.openai.com/oauth/revoke"
+    ));
+    assert!(!same_origin(
+        "https://auth.openai.com",
+        "http://auth.openai.com/oauth/revoke"
+    ));
+    assert!(!same_origin(
+        "https://auth.openai.com",
+        "https://evil.example/oauth/revoke"
+    ));
+    assert!(!same_origin(
+        "http://127.0.0.1:8000",
+        "http://127.0.0.1:9000/revoke"
+    ));
+
+    let tmp = TempDir::new().unwrap();
+
+    // 2. Corrupt auth.json must fail closed on write paths instead of silently wiping stored secrets.
+    let corrupt_home = tmp.path().join("corrupt");
+    fs::create_dir_all(&corrupt_home).unwrap();
+    let corrupt_store = AuthStore::new(corrupt_home);
+    fs::write(corrupt_store.auth_path(), "{corrupt json").unwrap();
+    let err = corrupt_store
+        .set_api_key("OPENAI_API_KEY", Some("sk-new"))
+        .unwrap_err();
+    assert!(err.to_string().contains("failed to parse"));
+    assert_eq!(
+        fs::read_to_string(corrupt_store.auth_path()).unwrap(),
+        "{corrupt json"
+    );
+
+    // 3. Concurrent stale-token refresh issues exactly 1 POST to /api/accounts/oauth/token.
+    let token_resp = json!({
+        "access_token": "tok_v2",
+        "refresh_token": "ref_v2",
+        "expires_in": 3600
+    })
+    .to_string();
+    let (oauth_base, oauth_reqs) = spawn_mock_server(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: token_resp,
+    }])
+    .await;
+
+    let refresh_home = tmp.path().join("refresh");
+    let store = AuthStore::new(refresh_home);
+    let mut af = AuthFile {
+        active: Some("sub_1".into()),
+        ..AuthFile::default()
+    };
+    af.accounts.insert(
+        "sub_1".into(),
+        ChatGptAccount {
+            subject: "sub_1".into(),
+            email: Some("dev@example.com".into()),
+            issuer: Some("https://auth.openai.com".into()),
+            client_id: "dynamic_agent_client".into(),
+            ext_agent_host_id: "urn:uuid:test".into(),
+            access_token: Some("tok_v1".into()),
+            refresh_token: Some("ref_v1".into()),
+            expires_at: Some(neo::auth::now_unix() + 3600.0),
+            plan_usage: true,
+            ..ChatGptAccount::default()
+        },
+    );
+    store.save(&af).unwrap();
+
+    let client = reqwest::Client::new();
+    let (r1, r2) = tokio::join!(
+        store.access_token_at(&client, Some("tok_v1"), &oauth_base),
+        store.access_token_at(&client, Some("tok_v1"), &oauth_base),
+    );
+    assert_eq!(r1.unwrap(), "tok_v2");
+    assert_eq!(r2.unwrap(), "tok_v2");
+    assert_eq!(
+        oauth_reqs.lock().unwrap().len(),
+        1,
+        "concurrent stale-token callers must trigger only one refresh"
+    );
+
+    // 4. logout_chatgpt refuses cross-origin revocation_endpoint while still clearing local tokens.
+    let (evil_base, evil_reqs) = spawn_mock_server(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: "{}".into(),
+    }])
+    .await;
+    let oidc_body = json!({
+        "revocation_endpoint": format!("{evil_base}/steal")
+    })
+    .to_string();
+    let (logout_base, _) = spawn_mock_server(vec![MockResponse {
+        status: 200,
+        content_type: "application/json",
+        body: oidc_body,
+    }])
+    .await;
+    let revoked = store
+        .logout_chatgpt_at(&client, &logout_base)
+        .await
+        .unwrap();
+    assert!(!revoked, "cross-origin revocation must be refused");
+    assert!(
+        evil_reqs.lock().unwrap().is_empty(),
+        "refresh token must never be sent cross-origin"
+    );
+    assert!(!store.has_chatgpt_login());
+}
+
+#[test]
+fn queue_image_view_enforces_size_and_regular_file_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let sdir = tmp.path().join("sess");
+    fs::create_dir_all(&sdir).unwrap();
+
+    // Directory is rejected as non-regular file.
+    let dir_err = queue_image_view(&sdir, tmp.path(), 1024).unwrap_err();
+    assert!(dir_err.to_string().contains("not a regular file"));
+
+    // Oversized file is rejected immediately by metadata check.
+    let big = tmp.path().join("big.png");
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(2048, 0);
+    fs::write(&big, &bytes).unwrap();
+    let size_err = queue_image_view(&sdir, &big, 1024).unwrap_err();
+    assert!(size_err.to_string().contains("exceeds max size"));
 }

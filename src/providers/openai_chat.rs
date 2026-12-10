@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -171,7 +170,6 @@ pub async fn send(
     let mut builder = client
         .post(&url)
         .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(300))
         .json(&body);
     if let Some(tok) = req.token {
         builder = builder.header("Authorization", format!("Bearer {tok}"));

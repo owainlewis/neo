@@ -2238,7 +2238,7 @@ async fn handle_model_slash(args: &[&str], agent: &mut Agent, app: &mut App) -> 
                 &agent.cfg.auth,
                 &agent.cfg.api_base,
                 &agent.cfg.api_key_env,
-                false,
+                None,
             )
             .await
             .ok()

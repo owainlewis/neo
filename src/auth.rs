@@ -187,6 +187,20 @@ impl AuthStore {
             .unwrap_or_default()
     }
 
+    pub fn load_strict(&self) -> Result<AuthFile> {
+        let path = self.auth_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+                NeoError::Message(format!(
+                    "failed to parse {}: {e} (fix or remove the file before modifying credentials)",
+                    path.display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AuthFile::default()),
+            Err(e) => Err(NeoError::Io(e)),
+        }
+    }
+
     pub fn save(&self, data: &AuthFile) -> Result<()> {
         let json = serde_json::to_string_pretty(data)? + "\n";
         write_private(&self.root, &self.auth_path(), &json)
@@ -266,7 +280,7 @@ impl AuthStore {
 
     pub fn set_api_key(&self, env_name: &str, value: Option<&str>) -> Result<()> {
         let _lock = self.lock_file()?;
-        let mut data = self.load();
+        let mut data = self.load_strict()?;
         match value {
             Some(v) => {
                 data.api_keys.insert(env_name.to_string(), v.to_string());
@@ -307,7 +321,7 @@ impl AuthStore {
         auth_mode: &str,
         api_base: &str,
         api_key_env: &str,
-        force_refresh: bool,
+        stale_token: Option<&str>,
     ) -> Result<(Option<String>, CredentialKind)> {
         if auth_mode == "chatgpt"
             && (provider != "openai-responses" || api_base.trim_end_matches('/') != OPENAI_API_BASE)
@@ -317,7 +331,7 @@ impl AuthStore {
             )));
         }
         if self.plan_signs(provider, auth_mode, api_base, api_key_env) {
-            let tok = self.access_token(client, force_refresh).await?;
+            let tok = self.access_token(client, stale_token).await?;
             return Ok((Some(tok), CredentialKind::ChatGpt));
         }
         if auth_mode == "auto" || auth_mode == "api_key" {
@@ -341,7 +355,17 @@ impl AuthStore {
     pub async fn access_token(
         &self,
         client: &reqwest::Client,
-        force_refresh: bool,
+        stale_token: Option<&str>,
+    ) -> Result<String> {
+        self.access_token_at(client, stale_token, &auth_base())
+            .await
+    }
+
+    pub async fn access_token_at(
+        &self,
+        client: &reqwest::Client,
+        stale_token: Option<&str>,
+        base: &str,
     ) -> Result<String> {
         let acct = self
             .active_account()
@@ -349,7 +373,7 @@ impl AuthStore {
             .ok_or_else(|| {
                 NeoError::NeedLogin("not signed in with ChatGPT; run `neo login`".into())
             })?;
-        if !force_refresh
+        if stale_token.is_none()
             && acct
                 .expires_at
                 .is_some_and(|exp| exp - REFRESH_MARGIN_S > now_unix())
@@ -357,10 +381,9 @@ impl AuthStore {
         {
             return Ok(tok);
         }
-        let seen = acct.access_token.clone();
         let _inproc = self.refresh_mutex.lock().await;
         let _lock = self.lock_file_async().await?;
-        let mut data = self.load();
+        let mut data = self.load_strict()?;
         let active_key = data
             .active
             .clone()
@@ -377,13 +400,13 @@ impl AuthStore {
             .expires_at
             .is_some_and(|exp| exp - REFRESH_MARGIN_S > now_unix());
         if fresh
-            && (!force_refresh || acct.access_token != seen)
+            && (stale_token.is_none() || acct.access_token.as_deref() != stale_token)
             && let Some(tok) = acct.access_token.clone()
         {
             return Ok(tok);
         }
 
-        let url = format!("{}/api/accounts/oauth/token", auth_base());
+        let url = format!("{}/api/accounts/oauth/token", base.trim_end_matches('/'));
         let resp = client
             .post(&url)
             .form(&[
@@ -552,8 +575,9 @@ impl AuthStore {
             ));
         }
 
-        let _lock = self.lock_file()?;
-        let mut data = self.load();
+        let _inproc = self.refresh_mutex.lock().await;
+        let _lock = self.lock_file_async().await?;
+        let mut data = self.load_strict()?;
         let acct = data
             .accounts
             .entry(claims.sub.clone())
@@ -575,19 +599,27 @@ impl AuthStore {
     }
 
     pub async fn logout_chatgpt(&self, client: &reqwest::Client) -> Result<bool> {
-        let _lock = self.lock_file()?;
-        let mut data = self.load();
-        let Some(active) = data.active.clone() else {
+        self.logout_chatgpt_at(client, &auth_base()).await
+    }
+
+    pub async fn logout_chatgpt_at(&self, client: &reqwest::Client, base: &str) -> Result<bool> {
+        let initial = self.load_strict()?;
+        let Some(active) = initial.active.clone() else {
             return Ok(true);
         };
-        let Some(acct) = data.accounts.get_mut(&active) else {
+        let Some(acct) = initial.accounts.get(&active) else {
             return Ok(true);
         };
         let Some(refresh) = acct.refresh_token.clone() else {
             return Ok(true);
         };
+        let client_id = acct.client_id.clone();
+
+        // Perform OIDC discovery and revocation outside the cross-process file lock,
+        // and only send the refresh token to a revocation endpoint on the same origin as base.
         let mut revoked = false;
-        let oidc_url = format!("{}/.well-known/openid-configuration", auth_base());
+        let base = base.trim_end_matches('/');
+        let oidc_url = format!("{base}/.well-known/openid-configuration");
         if let Ok(resp) = client
             .get(&oidc_url)
             .timeout(Duration::from_secs(15))
@@ -595,12 +627,13 @@ impl AuthStore {
             .await
             && let Ok(val) = resp.json::<serde_json::Value>().await
             && let Some(ep) = val.get("revocation_endpoint").and_then(|v| v.as_str())
+            && same_origin(base, ep)
             && let Ok(r) = client
                 .post(ep)
                 .form(&[
                     ("token", refresh.as_str()),
                     ("token_type_hint", "refresh_token"),
-                    ("client_id", acct.client_id.as_str()),
+                    ("client_id", client_id.as_str()),
                 ])
                 .timeout(Duration::from_secs(15))
                 .send()
@@ -609,10 +642,26 @@ impl AuthStore {
         {
             revoked = true;
         }
-        clear_tokens(acct);
-        self.save(&data)?;
+
+        let _inproc = self.refresh_mutex.lock().await;
+        let _lock = self.lock_file_async().await?;
+        let mut data = self.load_strict()?;
+        if let Some(acct_mut) = data.accounts.get_mut(&active) {
+            clear_tokens(acct_mut);
+            self.save(&data)?;
+        }
         Ok(revoked)
     }
+}
+
+pub fn same_origin(base: &str, candidate: &str) -> bool {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(base), reqwest::Url::parse(candidate)) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.host_str().is_some()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 #[derive(Debug, Deserialize)]

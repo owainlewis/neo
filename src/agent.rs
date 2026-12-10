@@ -116,8 +116,24 @@ impl Agent {
     pub fn open_with_store_and_depth(
         home: PathBuf,
         session_dir: PathBuf,
+        cfg: Config,
+        store: AuthStore,
+        depth: u8,
+    ) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .user_agent(format!("neo/{}", crate::VERSION))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
+            .build()?;
+        Self::open_with_resources(home, session_dir, cfg, store, client, depth)
+    }
+
+    fn open_with_resources(
+        home: PathBuf,
+        session_dir: PathBuf,
         mut cfg: Config,
         store: AuthStore,
+        client: reqwest::Client,
         depth: u8,
     ) -> Result<Self> {
         ensure_session_layout(&session_dir)?;
@@ -126,9 +142,6 @@ impl Agent {
         }
         let trace_root = trace_dir(&home, &session_dir);
         let neo_bin = default_neo_bin();
-        let client = reqwest::Client::builder()
-            .user_agent(format!("neo/{}", crate::VERSION))
-            .build()?;
 
         let mut agent = Self {
             home,
@@ -864,6 +877,7 @@ impl Agent {
         let parent_dir = self.session_dir.clone();
         let base_cfg = self.cfg.clone();
         let shared_store = self.store.clone();
+        let shared_client = self.client.clone();
         let remaining_cost = self
             .cfg
             .max_cost_usd
@@ -878,6 +892,7 @@ impl Agent {
                 let parent_dir = parent_dir.clone();
                 let mut child_cfg = base_cfg.clone();
                 let store = shared_store.clone();
+                let client = shared_client.clone();
                 child_cfg.max_cost_usd = remaining_cost;
                 let mut child_cancel = cancel.clone();
 
@@ -888,8 +903,8 @@ impl Agent {
                     };
                     let start = Instant::now();
                     let child_dir = parent_dir.join("sub").join(&sub_id);
-                    let mut child = match Agent::open_with_store_and_depth(
-                        home, child_dir, child_cfg, store, next_depth,
+                    let mut child = match Agent::open_with_resources(
+                        home, child_dir, child_cfg, store, client, next_depth,
                     ) {
                         Ok(a) => a,
                         Err(e) => {
@@ -1090,7 +1105,7 @@ impl Agent {
         on_event: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &mut watch::Receiver<bool>,
     ) -> std::result::Result<ModelResponse, ApiError> {
-        let mut force_refresh = false;
+        let mut stale_token: Option<String> = None;
         let mut refreshed = false;
         let max_retries = 4u32;
 
@@ -1098,19 +1113,47 @@ impl Agent {
             if *cancel.borrow() {
                 return Err(ApiError::cancelled());
             }
-            let (token, cred_kind) = self
-                .store
-                .credentials(
+            let creds_res = tokio::select! {
+                r = self.store.credentials(
                     &self.client,
                     &self.cfg.provider,
                     &self.cfg.auth,
                     &self.cfg.api_base,
                     &self.cfg.api_key_env,
-                    force_refresh,
-                )
-                .await
-                .map_err(|e| ApiError::http(401, e.to_string(), None))?;
-            force_refresh = false;
+                    stale_token.as_deref(),
+                ) => r,
+                _ = wait_cancel(cancel) => return Err(ApiError::cancelled()),
+            };
+            let (token, cred_kind) = match creds_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let api_err = match &e {
+                        NeoError::Http(_) => ApiError::network(e.to_string()),
+                        NeoError::Message(msg)
+                            if msg.contains("HTTP 5")
+                                || msg.contains("HTTP 429")
+                                || msg.contains("timed out") =>
+                        {
+                            ApiError::network(msg.clone())
+                        }
+                        _ => ApiError::http(401, e.to_string(), None),
+                    };
+                    if !api_err.is_retryable() || attempt == max_retries {
+                        return Err(api_err);
+                    }
+                    let wait = (0.5 * (1u64 << attempt) as f64).min(30.0);
+                    on_event(AgentEvent::Notice(format!(
+                        "retrying auth refresh in {wait:.1}s (attempt {}/{max_retries})",
+                        attempt + 1
+                    )));
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                        _ = wait_cancel(cancel) => return Err(ApiError::cancelled()),
+                    }
+                    continue;
+                }
+            };
+            stale_token = None;
 
             let mut req_cfg = self.cfg.clone();
             req_cfg.tools = self.effective_tools_for_session();
@@ -1152,7 +1195,7 @@ impl Agent {
                     }
                     if err.status == 401 && cred_kind == CredentialKind::ChatGpt && !refreshed {
                         refreshed = true;
-                        force_refresh = true;
+                        stale_token = token.clone();
                         continue;
                     }
                     if !err.is_retryable() || attempt == max_retries {
