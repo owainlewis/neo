@@ -247,15 +247,23 @@ enum McpCmd {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    if let Err(err) = run() {
         eprintln!("neo: {err}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
+fn run_async(fut: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    build_runtime()?.block_on(fut)
+}
+
+#[inline(never)]
+fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Runtime::new()?)
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let home = neo_home();
 
@@ -269,8 +277,13 @@ async fn run() -> Result<()> {
                 provider,
                 new_account,
                 no_browser,
-            } => handle_login(&home, provider.as_deref(), new_account, no_browser).await,
-            Commands::Logout => {
+            } => run_async(handle_login(
+                &home,
+                provider.as_deref(),
+                new_account,
+                no_browser,
+            )),
+            Commands::Logout => run_async(async move {
                 let store = AuthStore::new(home);
                 let client = reqwest::Client::new();
                 let revoked = store.logout_chatgpt(&client).await?;
@@ -279,12 +292,17 @@ async fn run() -> Result<()> {
                     if revoked { " (token revoked)" } else { "" }
                 );
                 Ok(())
-            }
+            }),
             Commands::Model {
                 name,
                 provider,
                 list,
-            } => handle_model_cmd(&home, name.as_deref(), provider.as_deref(), list).await,
+            } => run_async(handle_model_cmd(
+                &home,
+                name.as_deref(),
+                provider.as_deref(),
+                list,
+            )),
             Commands::Tools { action, name } => {
                 handle_tools_cmd(&home, action.as_deref(), name.as_deref())
             }
@@ -332,17 +350,19 @@ async fn run() -> Result<()> {
                         }
                         Ok(())
                     }
-                    McpCmd::Tools { server } => {
+                    McpCmd::Tools { server } => run_async(async move {
                         let out = neo::mcp::list_tools_from(&servers, &server).await?;
                         println!("{out}");
                         Ok(())
-                    }
+                    }),
                     McpCmd::Call { server, tool, args } => {
                         let parsed: serde_json::Value = serde_json::from_str(&args)?;
-                        let out =
-                            neo::mcp::call_tool_from(&servers, &server, &tool, parsed).await?;
-                        println!("{out}");
-                        Ok(())
+                        run_async(async move {
+                            let out =
+                                neo::mcp::call_tool_from(&servers, &server, &tool, parsed).await?;
+                            println!("{out}");
+                            Ok(())
+                        })
                     }
                 }
             }
@@ -363,7 +383,7 @@ async fn run() -> Result<()> {
                     cfg.enable_tool("subagent");
                 }
                 cfg.sandbox = cfg.sandbox || sandbox;
-                neo::acp::run_stdio(home, cfg).await
+                run_async(neo::acp::run_stdio(home, cfg))
             }
             Commands::Stats { limit } => {
                 print_stats(&home, limit);
@@ -372,6 +392,10 @@ async fn run() -> Result<()> {
         };
     }
 
+    run_async(run_agent(cli, home))
+}
+
+async fn run_agent(cli: Cli, home: PathBuf) -> Result<()> {
     if cli.json && cli.prompt.is_none() {
         return Err(NeoError::Message("--json requires -p/--prompt".into()));
     }

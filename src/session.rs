@@ -4,10 +4,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -294,8 +294,33 @@ pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     }
 }
 
+pub fn format_utc_stamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
 pub fn new_session_dir(home: &Path) -> Result<PathBuf> {
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stamp = format_utc_stamp(secs);
     let short = &Uuid::new_v4().simple().to_string()[..8];
     let dir = home.join("sessions").join(format!("{stamp}-{short}"));
     ensure_session_layout(&dir)?;
@@ -824,4 +849,22 @@ pub fn default_neo_bin() -> String {
 
 pub fn default_home() -> PathBuf {
     neo_home()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_utc_stamp;
+
+    #[test]
+    fn utc_stamp_formats_epoch_leap_day_and_year_boundaries() {
+        assert_eq!(format_utc_stamp(0), "19700101-000000");
+        // 2024-02-29 23:59:59 UTC (leap year)
+        assert_eq!(format_utc_stamp(1_709_251_199), "20240229-235959");
+        // 2024-03-01 00:00:00 UTC
+        assert_eq!(format_utc_stamp(1_709_251_200), "20240301-000000");
+        // 2025-12-31 23:59:59 UTC
+        assert_eq!(format_utc_stamp(1_767_225_599), "20251231-235959");
+        // 2026-01-01 00:00:00 UTC
+        assert_eq!(format_utc_stamp(1_767_225_600), "20260101-000000");
+    }
 }

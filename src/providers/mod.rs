@@ -365,11 +365,25 @@ impl SseParser {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim_end_matches(['\r', '\n']);
-            self.process_line(line, &mut out);
+        let mut start = 0usize;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let mut end = start + rel;
+            if end > start && self.buf[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let raw = &self.buf[start..end];
+            if let Ok(line) = std::str::from_utf8(raw) {
+                Self::process_line(&mut self.event, &mut self.data, line, &mut out);
+            } else {
+                let lossy = String::from_utf8_lossy(raw);
+                Self::process_line(&mut self.event, &mut self.data, &lossy, &mut out);
+            }
+            start += rel + 1;
+        }
+        if start == self.buf.len() {
+            self.buf.clear();
+        } else if start > 0 {
+            self.buf.drain(..start);
         }
         out
     }
@@ -380,23 +394,39 @@ impl SseParser {
             let rem = String::from_utf8_lossy(&self.buf).into_owned();
             self.buf.clear();
             let line = rem.trim_end_matches(['\r', '\n']);
-            self.process_line(line, &mut out);
+            Self::process_line(&mut self.event, &mut self.data, line, &mut out);
         }
-        if !self.data.is_empty() {
-            out.push((self.event.take(), self.data.join("\n")));
-            self.data.clear();
-        }
+        Self::flush_event(&mut self.event, &mut self.data, &mut out);
         out
     }
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<(Option<String>, String)>) {
+    fn flush_event(
+        event: &mut Option<String>,
+        data: &mut Vec<String>,
+        out: &mut Vec<(Option<String>, String)>,
+    ) {
+        if data.is_empty() {
+            *event = None;
+            return;
+        }
+        let payload = if data.len() == 1 {
+            data.pop().unwrap_or_default()
+        } else {
+            let joined = data.join("\n");
+            data.clear();
+            joined
+        };
+        out.push((event.take(), payload));
+    }
+
+    fn process_line(
+        event: &mut Option<String>,
+        data: &mut Vec<String>,
+        line: &str,
+        out: &mut Vec<(Option<String>, String)>,
+    ) {
         if line.is_empty() {
-            if !self.data.is_empty() {
-                out.push((self.event.take(), self.data.join("\n")));
-                self.data.clear();
-            } else {
-                self.event = None;
-            }
+            Self::flush_event(event, data, out);
             return;
         }
         if line.starts_with(':') {
@@ -405,8 +435,8 @@ impl SseParser {
         let (field, val) = line.split_once(':').unwrap_or((line, ""));
         let val = val.strip_prefix(' ').unwrap_or(val);
         match field {
-            "event" => self.event = Some(val.to_string()),
-            "data" => self.data.push(val.to_string()),
+            "event" => *event = Some(val.to_string()),
+            "data" => data.push(val.to_string()),
             _ => {}
         }
     }
@@ -829,5 +859,41 @@ fn lookup_price(model: &str) -> Option<ModelPrice> {
         "deepseek-v4-pro" => Some(p(0.66, 0.022, 0.66, 1.98)),
         "deepseek-v4.1-flash" | "deepseek-v4-flash" => Some(p(0.15, 0.003, 0.15, 0.60)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SseParser;
+
+    #[test]
+    fn sse_parser_handles_chunk_splits_crlf_multiline_utf8_and_volume() {
+        let mut p = SseParser::new();
+        // Split a multi-byte UTF-8 char (🚀 = F0 9F 9A 80) across chunks with CRLF and comments.
+        let raw = b": keepalive\r\nevent: delta\r\ndata: hello \xf0\x9f\x9a\x80\r\ndata: line2\r\n\r\ndata: trailing";
+        let mut events = Vec::new();
+        events.extend(p.push(&raw[..34]));
+        events.extend(p.push(&raw[34..]));
+        events.extend(p.finish());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0.as_deref(), Some("delta"));
+        assert_eq!(events[0].1, "hello 🚀\nline2");
+        assert_eq!(events[1].0, None);
+        assert_eq!(events[1].1, "trailing");
+
+        // 10,000 events in a single chunk must parse in O(N) time without quadratic shifting.
+        let mut bulk = String::with_capacity(300_000);
+        for i in 0..10_000 {
+            bulk.push_str(&format!("event: tick\ndata: {{\"i\":{i}}}\n\n"));
+        }
+        let mut p2 = SseParser::new();
+        let started = std::time::Instant::now();
+        let parsed = p2.push(bulk.as_bytes());
+        assert_eq!(parsed.len(), 10_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "10k SSE events took {:?}",
+            started.elapsed()
+        );
     }
 }
