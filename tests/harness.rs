@@ -3300,3 +3300,170 @@ async fn login_chatgpt_cancellable_aborts_promptly() {
         started.elapsed()
     );
 }
+
+#[test]
+fn cli_validation_doctor_login_hints_and_sessions_filtering() {
+    use neo::session::SessionMeta;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    let bin = env!("CARGO_BIN_EXE_neo");
+
+    // 1. Invalid flags and empty prompt fail closed with valid options.
+    let bad_prov = std::process::Command::new(bin)
+        .args(["--provider", "antropic", "-p", "hi"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!bad_prov.status.success());
+    assert!(String::from_utf8_lossy(&bad_prov.stderr).contains("unknown provider `antropic`"));
+
+    let bad_auth = std::process::Command::new(bin)
+        .args(["--auth", "magic", "-p", "hi"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!bad_auth.status.success());
+    assert!(String::from_utf8_lossy(&bad_auth.stderr).contains("unknown auth mode `magic`"));
+
+    let bad_effort = std::process::Command::new(bin)
+        .args(["--effort", "ultra", "-p", "hi"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!bad_effort.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_effort.stderr).contains("unknown reasoning effort `ultra`")
+    );
+
+    let empty_prompt = std::process::Command::new(bin)
+        .args(["-p", "   "])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!empty_prompt.status.success());
+    assert!(String::from_utf8_lossy(&empty_prompt.stderr).contains("prompt cannot be empty"));
+
+    let conflict_prompt = std::process::Command::new(bin)
+        .args([
+            "--system-prompt",
+            "a",
+            "--system-prompt-file",
+            "b.md",
+            "-p",
+            "hi",
+        ])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!conflict_prompt.status.success());
+
+    let conflict_wt = std::process::Command::new(bin)
+        .args(["--worktree", "--continue", "-p", "hi"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!conflict_wt.status.success());
+
+    // 2. Piped `neo login anthropic` saves key and prints next-step model switch hint.
+    let mut login_child = std::process::Command::new(bin)
+        .args(["login", "anthropic"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    login_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"sk-ant-test-key\n")
+        .unwrap();
+    let login_out = login_child.wait_with_output().unwrap();
+    assert!(login_out.status.success());
+    let login_stdout = String::from_utf8_lossy(&login_out.stdout);
+    assert!(login_stdout.contains("Saved ANTHROPIC_API_KEY"));
+    assert!(login_stdout.contains("neo model claude-sonnet-5-5"));
+
+    // 3. `neo doctor` reports defaults when config.json is absent, warns on 0644 auth.json, and fails on broken prompt.
+    let auth_path = home.join("auth.json");
+    fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let doc_ok = std::process::Command::new(bin)
+        .arg("doctor")
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(doc_ok.status.success());
+    let doc_stdout = String::from_utf8_lossy(&doc_ok.stdout);
+    assert!(doc_stdout.contains("defaults (no "));
+    assert!(doc_stdout.contains("chmod 600"));
+
+    fs::write(
+        home.join("config.json"),
+        r#"{"system_prompt_file": "/nonexistent/missing-prompt.md"}"#,
+    )
+    .unwrap();
+    let doc_fail = std::process::Command::new(bin)
+        .arg("doctor")
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        !doc_fail.status.success(),
+        "doctor must exit non-zero on prompt error"
+    );
+    assert!(String::from_utf8_lossy(&doc_fail.stdout).contains("prompt:   ERROR"));
+
+    // 4. `neo sessions` filters by workdir BEFORE truncating (finds repo_a behind 60 newer repo_b sessions).
+    let sessions_root = home.join("sessions");
+    let old_dir = sessions_root.join("20250101-000000-oldrepoa/.state");
+    fs::create_dir_all(&old_dir).unwrap();
+    let mut old_meta = SessionMeta::new(&Config {
+        workdir: repo_a.clone(),
+        ..Config::default()
+    });
+    old_meta.model = "gpt-6-astra".into();
+    fs::write(
+        old_dir.join("meta.json"),
+        serde_json::to_vec(&old_meta).unwrap(),
+    )
+    .unwrap();
+    for i in 0..60 {
+        let d = sessions_root.join(format!("20260101-0000{i:02}-repob/.state"));
+        fs::create_dir_all(&d).unwrap();
+        let meta = SessionMeta::new(&Config {
+            workdir: repo_b.clone(),
+            ..Config::default()
+        });
+        fs::write(d.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+    let sess_out = std::process::Command::new(bin)
+        .args(["sessions", "--limit", "5"])
+        .current_dir(&repo_a)
+        .env("NEO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(sess_out.status.success());
+    let sess_stdout = String::from_utf8_lossy(&sess_out.stdout);
+    assert!(
+        sess_stdout.contains("20250101-000000-oldrepoa"),
+        "expected older repo_a session to be found: {sess_stdout}"
+    );
+}

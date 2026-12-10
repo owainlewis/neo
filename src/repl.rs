@@ -30,7 +30,8 @@ use crate::plugins::{
 };
 use crate::providers::{KNOWN_MODELS, default_context_window, fetch_remote_models};
 use crate::session::{
-    Config, active_instruction_files, collect_session_metas, load_skill_prompt, new_session_dir,
+    Config, active_instruction_files, collect_session_metas_for_workdir, load_skill_prompt,
+    new_session_dir,
 };
 use crate::{NeoError, Result, VERSION};
 
@@ -1715,17 +1716,8 @@ async fn handle_slash(
         "/prompt" => handle_prompt_slash(cmd, agent, app)?,
         "/plugins" | "/plugin" => handle_plugins_slash(&args[1..], agent, trusted, app)?,
         "/sessions" => {
-            let target = std::fs::canonicalize(&agent.cfg.workdir)
-                .unwrap_or_else(|_| agent.cfg.workdir.clone());
-            let metas: Vec<_> = collect_session_metas(&agent.home, 40)
-                .into_iter()
-                .filter(|(_, m)| {
-                    let md =
-                        std::fs::canonicalize(&m.workdir).unwrap_or_else(|_| m.workdir.clone());
-                    md == target
-                })
-                .take(10)
-                .collect();
+            let metas =
+                collect_session_metas_for_workdir(&agent.home, Some(&agent.cfg.workdir), 10);
             if metas.is_empty() {
                 app.push_note("·", C_MUTED, "no recorded sessions in this directory yet");
             } else {

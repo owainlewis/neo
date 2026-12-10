@@ -823,15 +823,30 @@ pub fn take_pending_images(session_dir: &Path) -> Vec<PendingImage> {
 }
 
 pub fn collect_session_metas(home: &Path, limit: usize) -> Vec<(String, SessionMeta)> {
+    collect_session_metas_for_workdir(home, None, limit)
+}
+
+pub fn collect_session_metas_for_workdir(
+    home: &Path,
+    workdir: Option<&Path>,
+    limit: usize,
+) -> Vec<(String, SessionMeta)> {
     let Ok(entries) = fs::read_dir(home.join("sessions")) else {
         return Vec::new();
     };
+    let target = workdir.map(|w| fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path().join(".state").join("meta.json");
         if let Ok(raw) = fs::read_to_string(p)
             && let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw)
         {
+            if let Some(ref want) = target {
+                let mdir = fs::canonicalize(&meta.workdir).unwrap_or_else(|_| meta.workdir.clone());
+                if &mdir != want {
+                    continue;
+                }
+            }
             out.push((entry.file_name().to_string_lossy().into_owned(), meta));
         }
     }
