@@ -1,0 +1,727 @@
+---
+import TerminalShowcase from './TerminalShowcase.astro';
+
+const installRelease =
+  'curl -fsSL https://raw.githubusercontent.com/owainlewis/neo/main/install.sh | bash';
+const installCargo = 'cargo install --git https://github.com/owainlewis/neo';
+
+const invariants = [
+  { value: '< 10 ms', label: 'Startup time' },
+  { value: '< 10 MB', label: 'Binary size' },
+  { value: '~180', label: 'Words in prompt' },
+  { value: '1', label: 'Default tool (bash)' },
+  { value: '0', label: 'Unsafe Rust blocks' },
+];
+
+const comparisons = [
+  {
+    dimension: 'Tools',
+    typical: 'Dozens of built-in file, grep, glob, todo, and plan tools loaded on every turn.',
+    neo: 'Uses bash by default. Optional subagent tool stays off until you enable it.',
+  },
+  {
+    dimension: 'Context',
+    typical: 'Automatic background compaction and hidden prompt reminders.',
+    neo: 'Saves the conversation to plain transcript.json. Edit it anytime, with automatic rollback if an edit fails.',
+  },
+  {
+    dimension: 'System prompt',
+    typical: 'Thousands of words of fixed instructions you cannot easily change.',
+    neo: 'A ~180-word prompt in plain Markdown. Edit ~/.neo/prompt.md, pass a flag, or update it live with /prompt.',
+  },
+  {
+    dimension: 'Plugins',
+    typical: 'Embedded JavaScript runtimes, background daemons, and upfront MCP schemas.',
+    neo: 'Plain folders with plugin.json for skills, prompt notes, hooks, and on-demand MCP servers.',
+  },
+  {
+    dimension: 'Safety',
+    typical: 'Repeated yes/no approval prompts for every shell command.',
+    neo: 'Scrubs secret env vars, requires folder trust, and supports --sandbox, --worktree, and pre_bash hooks.',
+  },
+];
+
+// Provider marks use SVG paths from Simple Icons (CC0-1.0).
+const providers = [
+  {
+    name: 'OpenAI',
+    auth: 'Sign in with ChatGPT or API key',
+    transport: '/v1/responses · default',
+    path: 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z',
+  },
+  {
+    name: 'Anthropic',
+    auth: 'ANTHROPIC_API_KEY or neo login anthropic',
+    transport: 'Messages API',
+    path: 'M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z',
+  },
+  {
+    name: 'Google Gemini',
+    auth: 'GEMINI_API_KEY or neo login gemini',
+    transport: 'Streaming SSE',
+    path: 'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81',
+  },
+  {
+    name: 'OpenRouter',
+    auth: 'OPENROUTER_API_KEY · live /models',
+    transport: 'Streaming SSE',
+    path: 'M16.778 1.844v1.919q-.569-.026-1.138-.032-.708-.008-1.415.037c-1.93.126-4.023.728-6.149 2.237-2.911 2.066-2.731 1.95-4.14 2.75-.396.223-1.342.574-2.185.798-.841.225-1.753.333-1.751.333v4.229s.768.108 1.61.333c.842.224 1.789.575 2.185.799 1.41.798 1.228.683 4.14 2.75 2.126 1.509 4.22 2.11 6.148 2.236.88.058 1.716.041 2.555.005v1.918l7.222-4.168-7.222-4.17v2.176c-.86.038-1.611.065-2.278.021-1.364-.09-2.417-.357-3.979-1.465-2.244-1.593-2.866-2.027-3.68-2.508.889-.518 1.449-.906 3.822-2.59 1.56-1.109 2.614-1.377 3.978-1.466.667-.044 1.418-.017 2.278.02v2.176L24 6.014Z',
+  },
+  {
+    name: 'Any Gateway',
+    auth: 'Custom --api-base & --api-key-env',
+    transport: 'Local or hosted',
+    path: 'M12 2a10 10 0 1 0 10 10A10.011 10.011 0 0 0 12 2Zm6.93 9h-3.17a15.65 15.65 0 0 0-1.18-5.01A8.03 8.03 0 0 1 18.93 11ZM12 4.07c.83 1.2 1.48 3.53 1.76 6.93h-3.52c.28-3.4.93-5.73 1.76-6.93ZM4.26 14a7.82 7.82 0 0 1 0-4h3.38a16.52 16.52 0 0 0 0 4Zm.81 2h3.17a15.65 15.65 0 0 0 1.18 5.01A8.03 8.03 0 0 1 5.07 16Zm3.17-8H5.07a8.03 8.03 0 0 1 4.35-5.01A15.65 15.65 0 0 0 8.24 8ZM12 19.93c-.83-1.2-1.48-3.53-1.76-6.93h3.52c-.28 3.4-.93 5.73-1.76 6.93Zm2.58 1.08A15.65 15.65 0 0 0 15.76 16h3.17a8.03 8.03 0 0 1-4.35 5.01ZM16.36 14a16.52 16.52 0 0 0 0-4h3.38a7.82 7.82 0 0 1 0 4Z',
+  },
+];
+
+const safetyPillars = [
+  {
+    title: 'Secret env scrubbing',
+    detail:
+      'Removes *KEY*, *SECRET*, *TOKEN*, *PASSWORD*, *CREDENTIAL*, *PRIVATE*, and *AUTH* from child bash shells unless you allowlist a variable with --allow-env.',
+  },
+  {
+    title: 'Folder trust',
+    detail:
+      'Repository AGENTS.md files, skills, and plugins are ignored until you trust the folder or pass --trust for a single run.',
+  },
+  {
+    title: 'OS write sandbox',
+    detail:
+      '--sandbox limits file writes to your project folder, session folder, and temp directory using sandbox-exec on macOS and bwrap on Linux.',
+  },
+  {
+    title: 'Isolated git worktrees',
+    detail:
+      '--worktree creates a clean git worktree under ~/.neo/worktrees/ so experimental changes never touch your main working tree.',
+  },
+  {
+    title: 'Contained plugins & 0600 auth',
+    detail:
+      'Plugin file paths cannot escape their plugin directory. Credentials are stored atomically in ~/.neo/auth.json with mode 0600.',
+  },
+  {
+    title: 'pre_bash hooks',
+    detail:
+      'Run a shell script before every bash command with NEO_BASH_COMMAND set and a 15-second timeout. Return non-zero to block a command.',
+  },
+];
+
+const nonGoals = [
+  'No built-in file-read, file-edit, grep, glob, todo, or plan tools',
+  'No automatic context compaction or hidden progress reminders',
+  'No embedded JavaScript plugin runtime, background daemon, or Electron app',
+  'No unauthorized scraping of third-party consumer OAuth sessions',
+  'No per-command interactive approval popups',
+];
+---
+
+<div class="neo-home not-content" data-parallax-root>
+  <!-- Ambient Multi-Layer Parallax Atmosphere -->
+  <div class="neo-atmosphere" aria-hidden="true">
+    <div class="neo-atmo-grid" data-parallax="0.14"></div>
+    <div class="neo-orb neo-orb-1" data-parallax="0.26"></div>
+    <div class="neo-orb neo-orb-2" data-parallax="-0.18"></div>
+    <div class="neo-orb neo-orb-3" data-parallax="0.2"></div>
+    <div class="neo-watermark-lambda" data-parallax="0.22">λ</div>
+  </div>
+
+  <header class="neo-topbar">
+    <div class="neo-topbar-inner">
+      <a class="neo-brand" href="/">
+        <span class="neo-brand-mark" aria-hidden="true">λ</span>
+        <span class="neo-brand-name">neo</span>
+        <span class="neo-version-pill">v3</span>
+      </a>
+      <nav class="neo-nav" aria-label="Primary">
+        <a href="#why-neo">Why Neo</a>
+        <a href="#features">Features</a>
+        <a href="#safety">Safety</a>
+        <a href="/docs/install/">Docs</a>
+        <a
+          class="neo-nav-github"
+          href="https://github.com/owainlewis/neo"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path
+              d="M12 1.27a11 11 0 0 0-3.48 21.46c.55.09.73-.28.73-.55v-1.84c-3.03.64-3.67-1.46-3.67-1.46-.55-1.29-1.28-1.65-1.28-1.65-.92-.65.1-.65.1-.65 1.1 0 1.73 1.1 1.73 1.1.92 1.65 2.57 1.2 3.21.92a2 2 0 0 1 .64-1.47c-2.47-.27-5.04-1.19-5.04-5.5 0-1.1.46-2.1 1.2-2.84a3.76 3.76 0 0 1 0-2.93s.91-.28 3.11 1.1c1.8-.49 3.7-.49 5.5 0 2.1-1.38 3.02-1.1 3.02-1.1a3.76 3.76 0 0 1 0 2.93c.83.74 1.2 1.74 1.2 2.94 0 4.21-2.57 5.13-5.04 5.4.45.37.82.92.82 2.02v3.03c0 .27.1.64.73.55A11 11 0 0 0 12 1.27"
+            ></path>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </nav>
+    </div>
+    <div class="neo-scroll-progress" data-scroll-progress aria-hidden="true"></div>
+  </header>
+
+  <!-- Hero -->
+  <section class="neo-hero" aria-labelledby="neo-title">
+    <div class="neo-hero-copy" data-parallax="-0.06">
+      <p class="neo-eyebrow">
+        <span class="neo-eyebrow-lambda" aria-hidden="true">λ</span>
+        Rust · Single Binary · macOS &amp; Linux · MIT
+      </p>
+      <h1 id="neo-title">A fast, minimal coding agent in your terminal.</h1>
+      <p class="neo-hero-lede">
+        Neo is a lightweight Rust coding agent. It connects to OpenAI, Anthropic, Gemini, or
+        OpenRouter, runs commands through <code>bash</code>, saves readable sessions to
+        <code>transcript.json</code>, and lets you edit its prompt and plugins directly.
+      </p>
+
+      <div class="neo-install-wrap" data-install-widget>
+        <div class="neo-install-modes" role="tablist" aria-label="Install method">
+          <button
+            type="button"
+            role="tab"
+            aria-selected="true"
+            class="neo-install-mode is-active"
+            data-install-cmd={installRelease}
+          >
+            Release installer (macOS / Linux)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected="false"
+            class="neo-install-mode"
+            data-install-cmd={installCargo}
+          >
+            Build with Cargo
+          </button>
+        </div>
+
+        <div class="neo-install-box">
+          <span class="neo-install-prompt" aria-hidden="true">$</span>
+          <code class="neo-install-code" data-install-code>{installRelease}</code>
+          <button
+            type="button"
+            class="neo-copy-btn"
+            data-copy-btn
+            aria-label="Copy install command"
+          >
+            <svg class="neo-icon-copy" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <svg class="neo-icon-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            <span data-copy-label>Copy</span>
+          </button>
+        </div>
+        <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+      </div>
+
+      <div class="neo-hero-actions">
+        <a class="neo-btn-primary" href="/docs/quick-start/">Get started →</a>
+        <a class="neo-btn-secondary" href="/docs/customization/">Customization &amp; plugins</a>
+        <a class="neo-btn-ghost" href="/docs/mission/">Read the mission</a>
+      </div>
+    </div>
+
+    <dl class="neo-invariants neo-reveal" aria-label="Neo technical specs">
+      {invariants.map((item) => (
+        <div class="neo-invariant">
+          <dt>{item.label}</dt>
+          <dd>{item.value}</dd>
+        </div>
+      ))}
+    </dl>
+
+    <div class="neo-hero-stage">
+      <div class="neo-float-chip neo-float-left" data-parallax="-0.11" aria-hidden="true">
+        <span class="neo-chip-dot"></span>
+        <span>&lt; 10 ms cold start · single Rust binary</span>
+      </div>
+      <div class="neo-float-chip neo-float-right" data-parallax="0.12" aria-hidden="true">
+        <span class="neo-chip-dot"></span>
+        <span>transcript.json · automatic rollback</span>
+      </div>
+
+      <div class="neo-hero-terminal" data-parallax-stage>
+        <TerminalShowcase />
+      </div>
+    </div>
+  </section>
+
+  <!-- Why Neo -->
+  <section id="why-neo" class="neo-section neo-section-border" aria-labelledby="why-title">
+    <div class="neo-container">
+      <div class="neo-section-head neo-reveal">
+        <p class="neo-label">Why Neo</p>
+        <h2 id="why-title">Simple by default.</h2>
+        <p class="neo-section-sub">
+          Many coding agents wrap models in dozens of custom tools, automatic compaction, and heavy
+          JavaScript runtimes. Neo keeps the agent loop small and transparent.
+        </p>
+      </div>
+
+      <div class="neo-compare neo-reveal" role="table" aria-label="Neo compared with typical coding agents">
+        <div class="neo-compare-head" role="row">
+          <span role="columnheader">Area</span>
+          <span role="columnheader">Typical coding agents</span>
+          <span role="columnheader">Neo</span>
+        </div>
+        {comparisons.map((row) => (
+          <div class="neo-compare-row" role="row">
+            <div class="neo-compare-dim" role="rowheader">{row.dimension}</div>
+            <div class="neo-compare-typical" role="cell">{row.typical}</div>
+            <div class="neo-compare-neo" role="cell">{row.neo}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <!-- Features Bento with Subtle Column Parallax -->
+  <section id="features" class="neo-section neo-section-border" aria-labelledby="arch-title">
+    <div class="neo-container">
+      <div class="neo-section-head neo-reveal">
+        <p class="neo-label">Features</p>
+        <h2 id="arch-title">What you get out of the box.</h2>
+        <p class="neo-section-sub">
+          Everything can be configured from the command line, inside the terminal UI, or by editing
+          plain files in <code>~/.neo/</code>.
+        </p>
+      </div>
+
+      <div class="neo-bento">
+        <article class="neo-card neo-reveal" data-parallax-card="0.04" data-spotlight>
+          <p class="neo-card-kicker">01 · Tools</p>
+          <h3><code>bash</code> by default, <code>subagent</code> when needed</h3>
+          <p>
+            Neo uses your normal shell tools instead of custom file or search wrappers. Enable
+            parallel in-process subagents only when a task benefits from them.
+          </p>
+          <pre class="neo-snippet"><code>neo tools enable subagent
+neo --subagents -p "audit all providers"
+/tools disable subagent --save</code></pre>
+        </article>
+
+        <article class="neo-card neo-reveal" data-parallax-card="-0.05" data-spotlight>
+          <p class="neo-card-kicker">02 · System Prompt</p>
+          <h3>A ~180-word prompt you can edit</h3>
+          <p>
+            Neo ships with a short default prompt describing the loop and tools. Override it in
+            <code>~/.neo/prompt.md</code>, pass a flag, or change it live with <code>/prompt</code>.
+          </p>
+          <pre class="neo-snippet"><code>neo prompt init
+neo --append-system-prompt "Run clippy."
+/prompt file ~/.neo/review.md --save</code></pre>
+        </article>
+
+        <article class="neo-card neo-reveal" data-parallax-card="0.04" data-spotlight>
+          <p class="neo-card-kicker">03 · Plugins</p>
+          <h3>Plain folder plugins</h3>
+          <p>
+            Put a <code>plugin.json</code> file in <code>~/.neo/plugins/</code> or a trusted repo's
+            <code>.neo/plugins/</code> to bundle skills, prompt notes, hooks, or MCP servers.
+          </p>
+          <pre class="neo-snippet"><code>&#123;
+  "name": "review-kit",
+  "prompt": "prompt.md",
+  "skills_dir": "skills",
+  "tools": ["subagent"]
+&#125;</code></pre>
+        </article>
+
+        <article class="neo-card neo-reveal" data-parallax-card="0.04" data-spotlight>
+          <p class="neo-card-kicker">04 · Skills &amp; MCP</p>
+          <h3>Skills on command, MCP on demand</h3>
+          <p>
+            Skills only run when you type <code>/&lt;skill&gt;</code> and are never auto-injected
+            into context. MCP servers are queried lazily from <code>bash</code>.
+          </p>
+          <pre class="neo-snippet"><code>/skills
+neo mcp servers
+neo mcp call docs search '&#123;"q":"sandbox"&#125;'</code></pre>
+        </article>
+
+        <article class="neo-card neo-reveal" data-parallax-card="-0.05" data-spotlight>
+          <p class="neo-card-kicker">05 · Sessions</p>
+          <h3>Editable <code>transcript.json</code></h3>
+          <p>
+            Each turn writes the full conversation in provider-native JSON. If you edit it and the
+            API rejects the change, Neo rolls back to <code>transcript.last_good.json</code>.
+          </p>
+          <pre class="neo-snippet"><code>/context      # transcript &amp; AGENTS.md
+neo stats     # cache hit rate &amp; cost
+neo -c        # resume latest session</code></pre>
+        </article>
+
+        <article class="neo-card neo-reveal" data-parallax-card="0.04" data-spotlight>
+          <p class="neo-card-kicker">06 · CLI &amp; Editors</p>
+          <h3>Interactive, headless, or via ACP</h3>
+          <p>
+            Work in the terminal UI, run scripts with streaming NDJSON, attach screenshots with
+            <code>neo view</code>, or connect editors over ACP v1 stdio.
+          </p>
+          <pre class="neo-snippet"><code>neo view screenshot.png
+neo -p "run tests" --json --trust
+neo acp       # ACP v1 stdio server</code></pre>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Safety -->
+  <section id="safety" class="neo-section neo-section-tinted" aria-labelledby="safety-title">
+    <div class="neo-container">
+      <div class="neo-section-head neo-reveal">
+        <p class="neo-label">Safety</p>
+        <h2 id="safety-title">Isolation without constant approval popups.</h2>
+        <p class="neo-section-sub">
+          Neo protects credentials and workspaces at the environment, folder, and operating-system
+          level so you can work without approving every command by hand.
+        </p>
+      </div>
+
+      <div class="neo-safety-grid">
+        {safetyPillars.map((item) => (
+          <article class="neo-safety-card neo-reveal" data-spotlight>
+            <h3>{item.title}</h3>
+            <p>{item.detail}</p>
+          </article>
+        ))}
+      </div>
+
+      <div class="neo-safety-bar neo-reveal">
+        <span class="neo-safety-bar-label">Isolated run</span>
+        <code>neo --sandbox --worktree -p "upgrade dependencies and run cargo test"</code>
+        <a href="/docs/safety/">Read safety docs →</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Providers -->
+  <section class="neo-section neo-section-border" aria-labelledby="providers-title">
+    <div class="neo-container">
+      <div class="neo-section-head neo-section-head-split neo-reveal">
+        <div>
+          <p class="neo-label">Models &amp; Providers</p>
+          <h2 id="providers-title">Use the model you want.</h2>
+        </div>
+        <p class="neo-section-sub">
+          Sign in with your ChatGPT Plus/Pro account via <code>neo login</code> or configure API
+          keys. Switch models or providers mid-session with <code>/model</code> and Neo converts
+          your transcript automatically.
+        </p>
+      </div>
+
+      <div class="neo-providers">
+        {providers.map((provider) => (
+          <div class="neo-provider-card neo-reveal" data-spotlight>
+            <div class="neo-provider-top">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                <path d={provider.path}></path>
+              </svg>
+              <strong>{provider.name}</strong>
+            </div>
+            <p class="neo-provider-auth">{provider.auth}</p>
+            <span class="neo-provider-transport">{provider.transport}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <!-- Plain Files on Disk & Getting Started -->
+  <section class="neo-section neo-section-border" aria-labelledby="disk-title">
+    <div class="neo-container neo-split-section">
+      <div class="neo-disk-col neo-reveal" data-parallax-card="0.05">
+        <p class="neo-label">Plain files on disk</p>
+        <h2 id="disk-title">Everything lives in <code>~/.neo/</code>.</h2>
+        <p class="neo-section-sub">
+          No hidden databases or background daemon. Your config, prompt, plugins, transcripts, and
+          logs are ordinary files you can read and edit directly.
+        </p>
+        <pre class="neo-tree"><code>~/.neo/
+├── auth.json                 <span class="neo-tree-comment"># mode 0600 OAuth &amp; API keys</span>
+├── config.json               <span class="neo-tree-comment"># model, tools, prompt, plugins, mcp</span>
+├── prompt.md                 <span class="neo-tree-comment"># optional global system prompt</span>
+├── trusted.json              <span class="neo-tree-comment"># trusted workspace paths</span>
+├── plugins/&lt;name&gt;/           <span class="neo-tree-comment"># plugin.json, prompt.md, skills/, hooks/</span>
+├── skills/&lt;name&gt;/SKILL.md    <span class="neo-tree-comment"># explicit /&lt;name&gt; skills</span>
+├── worktrees/&lt;id&gt;/           <span class="neo-tree-comment"># --worktree checkouts</span>
+└── sessions/&lt;stamp&gt;-&lt;id&gt;/
+    ├── transcript.json       <span class="neo-tree-comment"># editable conversation history</span>
+    ├── .state/transcript.last_good.json
+    └── log/outputs/          <span class="neo-tree-comment"># full bash stdout/stderr</span></code></pre>
+      </div>
+
+      <div class="neo-quickstart-col neo-reveal" data-parallax-card="-0.04">
+        <div class="neo-steps-box">
+          <p class="neo-label">Quick start</p>
+          <h3>Up and running in four steps</h3>
+          <ol class="neo-steps-list">
+            <li>
+              <span class="neo-step-num">1</span>
+              <div>
+                <strong>Install Neo</strong>
+                <code>curl -fsSL https://raw.githubusercontent.com/owainlewis/neo/main/install.sh | bash</code>
+              </div>
+            </li>
+            <li>
+              <span class="neo-step-num">2</span>
+              <div>
+                <strong>Sign in or save an API key</strong>
+                <code>neo login &nbsp;# ChatGPT OAuth · or neo login anthropic</code>
+              </div>
+            </li>
+            <li>
+              <span class="neo-step-num">3</span>
+              <div>
+                <strong>Check your setup</strong>
+                <code>neo doctor</code>
+              </div>
+            </li>
+            <li>
+              <span class="neo-step-num">4</span>
+              <div>
+                <strong>Start a session</strong>
+                <code>neo &nbsp;# or neo --sandbox --worktree</code>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <div class="neo-nongoals-box">
+          <p class="neo-label">What Neo deliberately leaves out</p>
+          <ul>
+            {nonGoals.map((item) => (
+              <li>
+                <span class="neo-x" aria-hidden="true">×</span>
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer class="neo-footer">
+    <div class="neo-container">
+      <div class="neo-cta-panel neo-reveal" data-spotlight>
+        <div>
+          <p class="neo-label">Get started</p>
+          <h2>Install Neo in one command.</h2>
+        </div>
+        <div class="neo-cta-links">
+          <a class="neo-btn-primary" href="/docs/install/">Install Neo →</a>
+          <a class="neo-btn-secondary" href="/docs/cli/">CLI &amp; TUI reference</a>
+        </div>
+      </div>
+
+      <div class="neo-footer-bottom">
+        <div class="neo-footer-brand">
+          <span class="neo-brand-mark" aria-hidden="true">λ</span>
+          <span>Neo · Minimal coding agent written in Rust · MIT License</span>
+        </div>
+        <nav class="neo-footer-links" aria-label="Footer">
+          <a href="/docs/install/">Install</a>
+          <a href="/docs/quick-start/">Quick start</a>
+          <a href="/docs/customization/">Customization</a>
+          <a href="/docs/architecture/">Architecture</a>
+          <a href="/docs/mission/">Mission</a>
+          <a href="https://github.com/owainlewis/neo" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<script>
+  // Install mode switcher and clipboard copy
+  document.querySelectorAll('[data-install-widget]').forEach((widget) => {
+    const modeButtons = Array.from(widget.querySelectorAll('[data-install-cmd]'));
+    const codeEl = widget.querySelector('[data-install-code]');
+    const copyBtn = widget.querySelector('[data-copy-btn]');
+    const copyLabel = widget.querySelector('[data-copy-label]');
+    const copyStatus = widget.querySelector('[data-copy-status]');
+
+    let currentCommand = codeEl?.textContent?.trim() || '';
+
+    modeButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cmd = btn.getAttribute('data-install-cmd') || '';
+        currentCommand = cmd;
+        if (codeEl) codeEl.textContent = cmd;
+        modeButtons.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+      });
+    });
+
+    copyBtn?.addEventListener('click', async () => {
+      let ok = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(currentCommand);
+          ok = true;
+        }
+      } catch {
+        ok = false;
+      }
+
+      if (!ok) {
+        const textarea = document.createElement('textarea');
+        textarea.value = currentCommand;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {
+          ok = document.execCommand('copy');
+        } catch {
+          ok = false;
+        }
+        textarea.remove();
+      }
+
+      if (ok) {
+        copyBtn.classList.add('is-copied');
+        if (copyLabel) copyLabel.textContent = 'Copied';
+        if (copyStatus) copyStatus.textContent = 'Install command copied to clipboard.';
+        setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          if (copyLabel) copyLabel.textContent = 'Copy';
+          if (copyStatus) copyStatus.textContent = '';
+        }, 1800);
+      } else if (copyStatus) {
+        copyStatus.textContent = 'Copy failed. Select the command manually.';
+      }
+    });
+  });
+
+  // Smooth GPU parallax, 3D terminal perspective, scroll progress, and section reveals
+  (() => {
+    const root = document.querySelector('[data-parallax-root]');
+    if (!root) return;
+
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const progressEl = root.querySelector('[data-scroll-progress]');
+    const parallaxEls = Array.from(root.querySelectorAll('[data-parallax]'));
+    const cardEls = Array.from(root.querySelectorAll('[data-parallax-card]'));
+    const stageEl = root.querySelector('[data-parallax-stage]');
+    const revealEls = Array.from(root.querySelectorAll('.neo-reveal'));
+
+    // Staggered entrance reveals
+    if (prefersReducedMotion || !('IntersectionObserver' in window)) {
+      revealEls.forEach((el) => el.classList.add('is-visible'));
+    } else {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              entry.target.classList.add('is-visible');
+              observer.unobserve(entry.target);
+            }
+          });
+        },
+        { threshold: 0.08, rootMargin: '0px 0px -40px 0px' },
+      );
+      revealEls.forEach((el, idx) => {
+        if (el instanceof HTMLElement) {
+          el.style.setProperty('--reveal-delay', `${(idx % 3) * 70}ms`);
+        }
+        observer.observe(el);
+      });
+    }
+
+    // Subtle radial hover spotlight on cards
+    if (!prefersReducedMotion) {
+      root.querySelectorAll('[data-spotlight]').forEach((card) => {
+        card.addEventListener('pointermove', (event) => {
+          if (!(card instanceof HTMLElement) || !(event instanceof PointerEvent)) return;
+          const rect = card.getBoundingClientRect();
+          card.style.setProperty('--mx', `${event.clientX - rect.left}px`);
+          card.style.setProperty('--my', `${event.clientY - rect.top}px`);
+        });
+      });
+    }
+
+    if (prefersReducedMotion) return;
+
+    let rafId = 0;
+
+    const updateParallax = () => {
+      rafId = 0;
+      const scrollY = window.scrollY;
+      const vh = window.innerHeight;
+      const vw = window.innerWidth;
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - vh);
+
+      if (progressEl instanceof HTMLElement) {
+        progressEl.style.transform = `scaleX(${Math.min(1, Math.max(0, scrollY / maxScroll))})`;
+      }
+
+      // Ensure fast jumps or anchor links never leave elements above the fold hidden
+      revealEls.forEach((el) => {
+        if (el.classList.contains('is-visible')) return;
+        if (el.getBoundingClientRect().top < vh * 1.04) {
+          el.classList.add('is-visible');
+        }
+      });
+
+      const enableParallax = vw >= 900;
+
+      // Atmospheric & hero parallax elements
+      parallaxEls.forEach((el) => {
+        if (!(el instanceof HTMLElement)) return;
+        if (!enableParallax) {
+          el.style.transform = '';
+          return;
+        }
+        const speed = Number(el.dataset.parallax || 0);
+        const clamped = Math.max(-180, Math.min(220, scrollY * speed));
+        el.style.transform = `translate3d(0, ${clamped.toFixed(1)}px, 0)`;
+      });
+
+      // 3D perspective glide for the hero terminal showcase
+      if (stageEl instanceof HTMLElement) {
+        if (!enableParallax) {
+          stageEl.style.transform = '';
+        } else {
+          const rect = stageEl.getBoundingClientRect();
+          const centerDelta = (rect.top + rect.height * 0.4 - vh * 0.52) / vh;
+          const clampedDelta = Math.max(-0.6, Math.min(0.8, centerDelta));
+          const rotateX = Math.max(0, clampedDelta * 7.5);
+          const scale = 1 - Math.max(0, clampedDelta) * 0.032;
+          const translateY = clampedDelta * 26;
+          stageEl.style.transform = `perspective(1400px) translate3d(0, ${translateY.toFixed(1)}px, 0) rotateX(${rotateX.toFixed(2)}deg) scale(${scale.toFixed(4)})`;
+        }
+      }
+
+      // Subtle viewport-centered column parallax for bento cards & split layout
+      cardEls.forEach((el) => {
+        if (!(el instanceof HTMLElement)) return;
+        if (!enableParallax) {
+          el.style.setProperty('--parallax-y', '0px');
+          return;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom < -120 || rect.top > vh + 120) return;
+        const speed = Number(el.dataset.parallaxCard || 0);
+        const offsetFromCenter = rect.top + rect.height / 2 - vh / 2;
+        const y = Math.max(-26, Math.min(26, offsetFromCenter * speed));
+        el.style.setProperty('--parallax-y', `${y.toFixed(1)}px`);
+      });
+    };
+
+    const schedule = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(updateParallax);
+    };
+
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    updateParallax();
+  })();
+</script>
