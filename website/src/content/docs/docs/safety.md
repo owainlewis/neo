@@ -7,7 +7,7 @@ Neo rejects per-command approval-popup fatigue in favor of explicit, fail-closed
 
 ## 1. Default secret environment scrubbing
 
-Every `bash` invocation and `pre_bash_hook` runs in a non-login `bash -c` child shell (so shell login profiles cannot silently re-export credentials) with environment variables matching any of these name patterns stripped by default:
+Every `bash` invocation runs in a non-login `bash -c` child shell (so shell login profiles cannot silently re-export credentials). Both `bash` and `pre_bash_hook` strip environment variables matching any of these name patterns by default:
 
 - `*KEY*`
 - `*SECRET*`

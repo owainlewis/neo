@@ -117,6 +117,7 @@ const nonGoals = [
 ];
 ---
 
+<script is:inline>document.documentElement.classList.add('neo-js');</script>
 <div class="neo-home not-content" data-parallax-root>
   <!-- Ambient Multi-Layer Parallax Atmosphere -->
   <div class="neo-atmosphere" aria-hidden="true">
@@ -172,11 +173,10 @@ const nonGoals = [
       </p>
 
       <div class="neo-install-wrap" data-install-widget>
-        <div class="neo-install-modes" role="tablist" aria-label="Install method">
+        <div class="neo-install-modes" role="group" aria-label="Install method">
           <button
             type="button"
-            role="tab"
-            aria-selected="true"
+            aria-pressed="true"
             class="neo-install-mode is-active"
             data-install-cmd={installRelease}
           >
@@ -184,8 +184,7 @@ const nonGoals = [
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected="false"
+            aria-pressed="false"
             class="neo-install-mode"
             data-install-cmd={installCargo}
           >
@@ -554,7 +553,7 @@ neo acp       # ACP v1 stdio server</code></pre>
         modeButtons.forEach((b) => {
           const active = b === btn;
           b.classList.toggle('is-active', active);
-          b.setAttribute('aria-selected', active ? 'true' : 'false');
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
       });
     });

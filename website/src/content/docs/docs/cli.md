@@ -80,4 +80,6 @@ description: Every Neo subcommand, CLI flag, composable primitive, and interacti
 | `Tab` | Complete slash command or `/<skill>` name |
 | `Up` / `Down` | Cycle composer input history |
 | `PgUp` / `PgDn`, `Shift+Up` / `Shift+Down` | Scroll transcript history mid-turn |
-| `Esc` / `Ctrl+C` | Interrupt active turn or jump to bottom |
+| `Esc` | Interrupt active turn or jump to bottom |
+| `Ctrl+C` | Interrupt active turn; when idle, clear input (press twice to exit) |
+| `Ctrl+D` | Exit Neo |

@@ -45,7 +45,7 @@ const scenarios = [
     ))}
   </div>
 
-  <div class="neo-terminal" aria-live="polite">
+  <div class="neo-terminal">
     <div class="neo-terminal-chrome">
       <div class="neo-terminal-brand">
         <span class="neo-term-lambda" aria-hidden="true">λ</span>
@@ -236,11 +236,10 @@ const scenarios = [
       </div>
 
       <div class="neo-ndjson">
-        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"session_start"</span>, <span class="neo-json-key">"sandbox"</span>: <span class="neo-json-str">"sandbox-exec"</span>, <span class="neo-json-key">"worktree"</span>: <span class="neo-json-str">"~/.neo/worktrees/8c41"</span>, <span class="neo-json-key">"scrubbed_env"</span>: <span class="neo-json-num">9</span></div>
-        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_start"</span>, <span class="neo-json-key">"tool"</span>: <span class="neo-json-str">"bash"</span>, <span class="neo-json-key">"command"</span>: <span class="neo-json-str">"cargo test --workspace auth::"</span></div>
-        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_end"</span>, <span class="neo-json-key">"exit_code"</span>: <span class="neo-json-num">0</span>, <span class="neo-json-key">"duration_ms"</span>: <span class="neo-json-num">940</span></div>
-        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"turn_done"</span>, <span class="neo-json-key">"turn"</span>: <span class="neo-json-num">2</span>, <span class="neo-json-key">"cached_tokens"</span>: <span class="neo-json-num">11840</span>, <span class="neo-json-key">"cost_usd"</span>: <span class="neo-json-num">0.021</span></div>
-        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"final"</span>, <span class="neo-json-key">"status"</span>: <span class="neo-json-str">"ok"</span>, <span class="neo-json-key">"reply"</span>: <span class="neo-json-str">"Verified single-flight OAuth refresh lock and 0600 atomic auth.json write."</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"init"</span>, <span class="neo-json-key">"model"</span>: <span class="neo-json-str">"gpt-6-astra"</span>, <span class="neo-json-key">"trusted"</span>: <span class="neo-json-num">true</span>, <span class="neo-json-key">"tools"</span>: <span class="neo-json-str">["bash"]</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_start"</span>, <span class="neo-json-key">"name"</span>: <span class="neo-json-str">"bash"</span>, <span class="neo-json-key">"command"</span>: <span class="neo-json-str">"cargo test --workspace auth::"</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_end"</span>, <span class="neo-json-key">"name"</span>: <span class="neo-json-str">"bash"</span>, <span class="neo-json-key">"exit_code"</span>: <span class="neo-json-num">0</span>, <span class="neo-json-key">"duration_s"</span>: <span class="neo-json-num">0.94</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"result"</span>, <span class="neo-json-key">"status"</span>: <span class="neo-json-str">"done"</span>, <span class="neo-json-key">"reply"</span>: <span class="neo-json-str">"OAuth refresh is single-flight; auth.json is written atomically at 0600."</span>, <span class="neo-json-key">"cost_usd"</span>: <span class="neo-json-num">0.021</span></div>
       </div>
 
       <div class="neo-composer">
@@ -253,9 +252,9 @@ const scenarios = [
 </div>
 
 <script>
-  document.querySelectorAll('[data-terminal-showcase]').forEach((root) => {
-    const tabs = Array.from(root.querySelectorAll('[role="tab"]'));
-    const panels = Array.from(root.querySelectorAll('[role="tabpanel"]'));
+  document.querySelectorAll<HTMLElement>('[data-terminal-showcase]').forEach((root) => {
+    const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
     const metaEl = root.querySelector('[data-terminal-meta]');
     const badgeEl = root.querySelector('[data-terminal-badge]');
 
