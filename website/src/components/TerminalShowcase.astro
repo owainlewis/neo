@@ -1,0 +1,300 @@
+---
+const scenarios = [
+  {
+    id: 'tui',
+    label: 'Interactive TUI',
+    meta: 'gpt-6-astra · medium · payments-api (main)',
+    badge: 'bash · 14.2k / 200k',
+  },
+  {
+    id: 'context',
+    label: 'Editable Context',
+    meta: 'claude-sonnet-5-5 · medium · checkout-svc (main)',
+    badge: 'transcript.json · edited',
+  },
+  {
+    id: 'plugins',
+    label: 'Prompts & Plugins',
+    meta: 'gpt-6-astra · high · neo (main)',
+    badge: 'bash, subagent · review-kit',
+  },
+  {
+    id: 'headless',
+    label: 'Headless & Sandbox',
+    meta: 'sandbox-exec · ~/.neo/worktrees/8c41',
+    badge: '--json --trust',
+  },
+];
+---
+
+<div class="neo-terminal-shell" data-terminal-showcase>
+  <div class="neo-terminal-tabs" role="tablist" aria-label="Neo workflow examples">
+    {scenarios.map((scenario, idx) => (
+      <button
+        type="button"
+        role="tab"
+        id={`tab-${scenario.id}`}
+        aria-selected={idx === 0 ? 'true' : 'false'}
+        aria-controls={`panel-${scenario.id}`}
+        tabindex={idx === 0 ? 0 : -1}
+        data-tab={scenario.id}
+        class:list={['neo-tab', { 'is-active': idx === 0 }]}
+      >
+        {scenario.label}
+      </button>
+    ))}
+  </div>
+
+  <div class="neo-terminal">
+    <div class="neo-terminal-chrome">
+      <div class="neo-terminal-brand">
+        <span class="neo-term-lambda" aria-hidden="true">λ</span>
+        <span class="neo-term-app">neo</span>
+        <span class="neo-term-meta" data-terminal-meta>{scenarios[0].meta}</span>
+      </div>
+      <span class="neo-term-pill" data-terminal-badge>{scenarios[0].badge}</span>
+    </div>
+
+    <!-- Panel 1: Interactive TUI -->
+    <div
+      id="panel-tui"
+      role="tabpanel"
+      aria-labelledby="tab-tui"
+      data-panel="tui"
+      data-meta={scenarios[0].meta}
+      data-badge={scenarios[0].badge}
+      class="neo-terminal-body"
+    >
+      <div class="neo-line neo-user-line">
+        <span class="neo-glyph-accent">λ</span>
+        <span>Fix the flaky SSE frame boundary test and verify with cargo test</span>
+      </div>
+
+      <div class="neo-receipts">
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool">bash</span>
+          <code>rg -n "parse_sse|SseParser" src/ tests/</code>
+          <span class="neo-receipt-time">0.08s</span>
+        </div>
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool">bash</span>
+          <code>cargo test --workspace sse_frame_boundary</code>
+          <span class="neo-receipt-time">1.3s</span>
+        </div>
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool">bash</span>
+          <code>git diff --stat</code>
+          <span class="neo-receipt-time">0.04s</span>
+        </div>
+      </div>
+
+      <div class="neo-reply">
+        <p>
+          Fixed multi-byte UTF-8 boundary slicing in <code>SseParser::feed</code>
+          (<code>src/providers/mod.rs:241</code>) so incomplete sequences buffer cleanly across chunk boundaries.
+        </p>
+        <p>
+          Added regression test <code>sse_frame_boundary_multibyte</code>. All 142 workspace tests pass.
+        </p>
+      </div>
+
+      <div class="neo-meter">
+        <span class="neo-meter-dot">·</span>
+        <code>[harness] turn 3 | context 14.2k / 200k tokens | total in 41.8k (cached 32.1k, 77%) out 1.9k | $0.04 | 0.4 min elapsed</code>
+      </div>
+
+      <div class="neo-composer">
+        <span class="neo-glyph-accent neo-pulse" aria-hidden="true">λ</span>
+        <span class="neo-composer-placeholder">Ask anything, or / for commands and skills…</span>
+        <span class="neo-composer-hints">shift+enter newline · tab complete · esc interrupt</span>
+      </div>
+    </div>
+
+    <!-- Panel 2: Editable Context -->
+    <div
+      id="panel-context"
+      role="tabpanel"
+      aria-labelledby="tab-context"
+      data-panel="context"
+      data-meta={scenarios[1].meta}
+      data-badge={scenarios[1].badge}
+      class="neo-terminal-body"
+      hidden
+    >
+      <div class="neo-line neo-user-line">
+        <span class="neo-glyph-accent">λ</span>
+        <span>Drop the noisy build logs from turns 2–5 before we refactor token refresh</span>
+      </div>
+
+      <div class="neo-receipts">
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool">bash</span>
+          <code>jq 'del(.[2:6])' "$NEO_SESSION/transcript.json" &gt; /tmp/t.json &amp;&amp; mv /tmp/t.json "$NEO_SESSION/transcript.json"</code>
+          <span class="neo-receipt-time">0.05s</span>
+        </div>
+      </div>
+
+      <div class="neo-harness-note">
+        <span class="neo-note-tag">·</span>
+        <code>[harness] loaded your edited transcript.json (18 -&gt; 14 items).</code>
+      </div>
+
+      <div class="neo-reply">
+        <p>
+          Removed 4 verbose build-log tool outputs directly from native <code>transcript.json</code>.
+          No hidden summarizer ran — previous state stays backed up in
+          <code>.state/transcript.last_good.json</code> for automatic rollback if an API edit is ever rejected.
+        </p>
+      </div>
+
+      <div class="neo-meter">
+        <span class="neo-meter-dot">·</span>
+        <code>[harness] turn 6 | context 19.2k / 200k tokens (was 84.6k) | total in 103.8k (cached 74%) out 3.1k | $0.09 | 1.1 min</code>
+      </div>
+
+      <div class="neo-composer">
+        <span class="neo-glyph-accent neo-pulse" aria-hidden="true">λ</span>
+        <span class="neo-composer-placeholder">/context to inspect transcript path, token count, and active AGENTS.md</span>
+        <span class="neo-composer-hints">provider-native JSON · SHA-256 tracked</span>
+      </div>
+    </div>
+
+    <!-- Panel 3: Prompts & Plugins -->
+    <div
+      id="panel-plugins"
+      role="tabpanel"
+      aria-labelledby="tab-plugins"
+      data-panel="plugins"
+      data-meta={scenarios[2].meta}
+      data-badge={scenarios[2].badge}
+      class="neo-terminal-body"
+      hidden
+    >
+      <div class="neo-line neo-user-line">
+        <span class="neo-glyph-accent">λ</span>
+        <span>/prompt append "Cite file paths and line numbers for every finding." --save</span>
+      </div>
+      <div class="neo-harness-note">
+        <span class="neo-note-tag">·</span>
+        <code>saved system_prompt_append to ~/.neo/config.json · resolved prompt: 194 words</code>
+      </div>
+
+      <div class="neo-line neo-user-line">
+        <span class="neo-glyph-accent">λ</span>
+        <span>/plugins enable review-kit --save</span>
+      </div>
+      <div class="neo-harness-note">
+        <span class="neo-note-tag">·</span>
+        <code>enabled plugin review-kit (skills: security-review · lazy MCP: github · tool: subagent)</code>
+      </div>
+
+      <div class="neo-line neo-user-line">
+        <span class="neo-glyph-accent">λ</span>
+        <span>/security-review origin/main...HEAD</span>
+      </div>
+
+      <div class="neo-receipts">
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool neo-tool-subagent">subagent</span>
+          <code>Audit OAuth token refresh and plugin path containment</code>
+          <span class="neo-receipt-time">3.2s</span>
+        </div>
+        <div class="neo-receipt">
+          <span class="neo-receipt-ok">✓</span>
+          <span class="neo-receipt-tool">bash</span>
+          <code>neo mcp call github get_pull_request '&#123;"number":398&#125;'</code>
+          <span class="neo-receipt-time">0.4s</span>
+        </div>
+      </div>
+
+      <div class="neo-composer">
+        <span class="neo-glyph-accent neo-pulse" aria-hidden="true">λ</span>
+        <span class="neo-composer-placeholder">Skills run only via /&lt;skill&gt; — never auto-injected into &lt;context&gt;</span>
+        <span class="neo-composer-hints">zero-VM plugins · lazy MCP via CLI</span>
+      </div>
+    </div>
+
+    <!-- Panel 4: Headless & Sandbox -->
+    <div
+      id="panel-headless"
+      role="tabpanel"
+      aria-labelledby="tab-headless"
+      data-panel="headless"
+      data-meta={scenarios[3].meta}
+      data-badge={scenarios[3].badge}
+      class="neo-terminal-body"
+      hidden
+    >
+      <div class="neo-line neo-shell-line">
+        <span class="neo-shell-prompt">$</span>
+        <code>neo --sandbox --worktree -p "audit auth refresh concurrency" --json --trust</code>
+      </div>
+
+      <div class="neo-ndjson">
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"init"</span>, <span class="neo-json-key">"model"</span>: <span class="neo-json-str">"gpt-6-astra"</span>, <span class="neo-json-key">"trusted"</span>: <span class="neo-json-num">true</span>, <span class="neo-json-key">"tools"</span>: <span class="neo-json-str">["bash"]</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_start"</span>, <span class="neo-json-key">"name"</span>: <span class="neo-json-str">"bash"</span>, <span class="neo-json-key">"command"</span>: <span class="neo-json-str">"cargo test --workspace auth::"</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"tool_end"</span>, <span class="neo-json-key">"name"</span>: <span class="neo-json-str">"bash"</span>, <span class="neo-json-key">"exit_code"</span>: <span class="neo-json-num">0</span>, <span class="neo-json-key">"duration_s"</span>: <span class="neo-json-num">0.94</span></div>
+        <div><span class="neo-json-key">"type"</span>: <span class="neo-json-str">"result"</span>, <span class="neo-json-key">"status"</span>: <span class="neo-json-str">"done"</span>, <span class="neo-json-key">"reply"</span>: <span class="neo-json-str">"OAuth refresh is single-flight; auth.json is written atomically at 0600."</span>, <span class="neo-json-key">"cost_usd"</span>: <span class="neo-json-num">0.021</span></div>
+      </div>
+
+      <div class="neo-composer">
+        <span class="neo-glyph-accent" aria-hidden="true">✓</span>
+        <span class="neo-composer-placeholder">Writes restricted to worktree + session dir · secrets scrubbed from child shells</span>
+        <span class="neo-composer-hints">exit 0 · macOS sandbox-exec / Linux bwrap</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-terminal-showcase]').forEach((root) => {
+    const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
+    const metaEl = root.querySelector('[data-terminal-meta]');
+    const badgeEl = root.querySelector('[data-terminal-badge]');
+
+    const activate = (targetId) => {
+      tabs.forEach((tab) => {
+        const selected = tab.getAttribute('data-tab') === targetId;
+        tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+        tab.setAttribute('tabindex', selected ? '0' : '-1');
+        tab.classList.toggle('is-active', selected);
+      });
+      panels.forEach((panel) => {
+        const match = panel.getAttribute('data-panel') === targetId;
+        panel.hidden = !match;
+        if (match) {
+          if (metaEl) metaEl.textContent = panel.getAttribute('data-meta') || '';
+          if (badgeEl) badgeEl.textContent = panel.getAttribute('data-badge') || '';
+        }
+      });
+    };
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => {
+        const id = tab.getAttribute('data-tab');
+        if (id) activate(id);
+      });
+
+      tab.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+        event.preventDefault();
+        const nextIndex =
+          event.key === 'ArrowRight'
+            ? (index + 1) % tabs.length
+            : (index - 1 + tabs.length) % tabs.length;
+        const nextTab = tabs[nextIndex];
+        const id = nextTab?.getAttribute('data-tab');
+        if (id) {
+          activate(id);
+          nextTab.focus();
+        }
+      });
+    });
+  });
+</script>
