@@ -92,9 +92,9 @@ const safetyPillars = [
       '--sandbox limits file writes to your project folder, session folder, and temp directory using sandbox-exec on macOS and bwrap on Linux.',
   },
   {
-    title: 'Isolated git worktrees',
+    title: 'Separate Git worktrees',
     detail:
-      '--worktree creates a clean git worktree under ~/.neo/worktrees/ so experimental changes never touch your main working tree.',
+      '--worktree starts Neo in a separate checkout under ~/.neo/worktrees/. Add --sandbox to restrict where shell commands can write.',
   },
   {
     title: 'Contained plugins & 0600 auth',

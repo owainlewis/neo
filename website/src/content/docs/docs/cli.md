@@ -46,8 +46,8 @@ description: Every Neo subcommand, CLI flag, composable primitive, and interacti
 | `--agents-file <path>` | Project instructions file relative to workdir or absolute (default `AGENTS.md`; `""` disables) |
 | `--enable-plugin <name>` | Enable a plugin for this run (repeatable) |
 | `--disable-plugin <name>` | Disable a plugin for this run (repeatable) |
-| `--worktree` | Run inside a fresh isolated git worktree under `~/.neo/worktrees/` |
-| `--sandbox` | Restrict `bash` writes to workdir and session dir (`sandbox-exec` / `bwrap`) |
+| `--worktree` | Run inside a separate Git worktree under `~/.neo/worktrees/` |
+| `--sandbox` | Restrict `bash` writes to the [allowed locations](/docs/safety/) |
 | `--allow-env <var>` | Pass specific env var(s) into `bash` despite secret scrubbing (repeatable) |
 | `--max-turns <n>` | Maximum turns per prompt (default `200`) |
 | `--max-cost <usd>` | Stop automatically when cumulative session cost reaches this cap |
@@ -79,7 +79,8 @@ description: Every Neo subcommand, CLI flag, composable primitive, and interacti
 | `Shift+Enter` / `Alt+Enter` | Insert newline in composer |
 | `Tab` | Complete slash command or `/<skill>` name |
 | `Up` / `Down` | Cycle composer input history |
-| `PgUp` / `PgDn`, `Shift+Up` / `Shift+Down` | Scroll transcript history mid-turn |
-| `Esc` | Interrupt active turn or jump to bottom |
+| `PgUp` / `PgDn`, `Shift+Up` / `Shift+Down` | Scroll transcript history |
+| `Ctrl+Home` / `Ctrl+End` | Jump to the top or bottom of the transcript |
+| `Esc` | Interrupt an active turn or, when idle, jump to the bottom of a scrolled transcript |
 | `Ctrl+C` | Interrupt active turn; when idle, clear input (press twice to exit) |
-| `Ctrl+D` | Exit Neo |
+| `Ctrl+D` | Exit when idle with an empty composer. Otherwise delete the character under the cursor, if any. |

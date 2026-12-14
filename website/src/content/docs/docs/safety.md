@@ -43,9 +43,11 @@ Passing `--sandbox` (or setting `"sandbox": true` in `~/.neo/config.json`, or to
 
 Neo uses `sandbox-exec` on macOS and `bwrap` (Bubblewrap) on Linux. Reads remain allowed so compilers, package caches, and system toolchains work without friction.
 
-## 4. Isolated git worktrees (`--worktree`)
+## 4. Separate Git worktrees (`--worktree`)
 
-Run `neo --worktree` to check out a fresh git worktree under `~/.neo/worktrees/<id>/` so experimental refactors or headless runs never touch your main working tree. Combine `--sandbox --worktree` for full workspace and filesystem write isolation.
+`neo --worktree` creates a new branch from `HEAD` and starts Neo in a separate checkout under `~/.neo/worktrees/<id>/`. Your uncommitted changes stay in the original checkout.
+
+Commands can still write to the original checkout by path. Use `neo --sandbox --worktree` to restrict shell writes to the locations listed above. The worktrees share Git metadata.
 
 ## 5. Strict plugin path containment
 
