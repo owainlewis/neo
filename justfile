@@ -6,11 +6,10 @@ fmt:
     cargo fmt --all
 
 check:
-    cargo fmt --all --check
-    cargo clippy --locked --workspace --all-targets -- -D warnings
-    cargo test --locked --workspace
-    bash -n install.sh
-    bash -n scripts/test-install.sh
+    ./check.sh
+
+rsi-check:
+    ./check.sh --full
 
 build:
     cargo build --release --locked
