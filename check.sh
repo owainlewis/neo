@@ -82,7 +82,8 @@ printf '  cargo_lints=ok\n'
 
 secret_pat='(sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{40,}|AIza[0-9A-Za-z_-]{35}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16})'
 scan_rc=0
-grep -rnE "$secret_pat" src/ tests/ docs/ scripts/ .github/ README.md Cargo.toml install.sh check.sh || scan_rc=$?
+# Report filenames only. Matching lines may contain credentials.
+grep -rlE "$secret_pat" src/ tests/ docs/ scripts/ .github/ README.md Cargo.toml install.sh check.sh || scan_rc=$?
 if [ "$scan_rc" -eq 0 ]; then
   printf 'FAIL: possible hardcoded secret detected\n' >&2
   exit 1
