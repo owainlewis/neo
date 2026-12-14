@@ -66,18 +66,23 @@ if [ "$prompt_words" -gt 250 ]; then
 fi
 printf '  prompt_words=%s budget<=250\n' "$prompt_words"
 
-for lint_spec in \
-  'unsafe_code:forbid' \
-  'unwrap_used:deny' \
-  'expect_used:deny' \
-  'panic:deny'; do
-  key="${lint_spec%%:*}"
-  val="${lint_spec##*:}"
-  if ! grep -Eq "^[[:space:]]*${key}[[:space:]]*=.*\"${val}\"" Cargo.toml; then
-    printf 'FAIL: Cargo.toml missing active safety lint: %s = "%s"\n' "$key" "$val" >&2
-    exit 1
-  fi
-done
+python3 - <<'PYTHON'
+import tomllib
+
+with open("Cargo.toml", "rb") as manifest:
+    lints = tomllib.load(manifest).get("lints", {})
+for group, key, level in [
+    ("rust", "unsafe_code", "forbid"),
+    ("clippy", "unwrap_used", "deny"),
+    ("clippy", "expect_used", "deny"),
+    ("clippy", "panic", "deny"),
+]:
+    value = lints.get(group, {}).get(key)
+    if isinstance(value, dict):
+        value = value.get("level")
+    if value != level:
+        raise SystemExit(f"FAIL: expected lints.{group}.{key} = {level!r} in Cargo.toml")
+PYTHON
 printf '  cargo_lints=ok\n'
 
 secret_pat='(sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{40,}|AIza[0-9A-Za-z_-]{35}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16})'
@@ -112,15 +117,14 @@ if [ "$FULL" -eq 1 ]; then
     exit 1
   fi
   startup_ms="$(python3 - "$bin" <<'PY'
-import subprocess, sys, time
+import statistics, subprocess, sys, time
 bin_path = sys.argv[1]
 ts = []
 for _ in range(20):
     t = time.perf_counter()
     subprocess.run([bin_path, "version"], stdout=subprocess.DEVNULL, check=True)
     ts.append((time.perf_counter() - t) * 1000.0)
-ts.sort()
-m = ts[len(ts) // 2]
+m = statistics.median(ts)
 print(f"{m:.2f}")
 if m >= 10.0:
     raise SystemExit(f"startup too slow: {m:.2f}ms (budget < 10.00ms)")

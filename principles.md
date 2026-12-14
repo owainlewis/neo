@@ -97,5 +97,5 @@ Every PR created by an autonomous RSI loop follows [WORKFLOW.md](WORKFLOW.md) an
    - **Risks:** edge cases, trade-offs, or rollback notes.
    - **Principles check:** confirmation that no `MISSION.md` non-goal or Anti-Fluff rule was violated.
 4. Pass a fresh read-only subagent review of `git diff origin/main...HEAD` against Section 3 and `WORKFLOW.md` before pushing.
-5. Wait for all GitHub Actions checks (`macos-latest` and `ubuntu-latest`) to pass, then squash-merge cleanly and delete the branch.
+5. Wait for all GitHub Actions checks (`macos-latest` and `ubuntu-latest`) to pass. Squash-merge only when the user explicitly asks.
 6. Never push directly to `main`, never force-push shared history, and never merge a PR with failing or pending required checks.

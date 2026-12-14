@@ -8,13 +8,15 @@ Read and follow this file before pushing any branch or opening a pull request. I
 3. Keep each PR focused on one coherent problem that clears all 5 Value Bar gates in [principles.md](principles.md). Reject fluff, churn, speculative abstractions, and `MISSION.md` non-goals.
 
 ## 2. Local Verification (Code Mode)
+The checks require Python 3.11 or newer for the standard library TOML parser.
+
 1. Run `./check.sh` (or `just check`) during iteration until it exits `0`. It runs:
    - `cargo fmt --all --check` plus formatting checks on any untracked `.rs` files
    - `cargo clippy --locked --workspace --all-targets -- -D warnings`
    - `cargo test --locked --workspace` (hermetic mock HTTP/SSE tests only; zero live LLM API calls)
    - `bash -n` on shell scripts and `./scripts/test-install.sh` (including temp-dir leak checks)
    - Neo RSI invariant guards (`src/prompt.md <= 250` words, active safety lints in `Cargo.toml`, `bash`-only default tool unit test, and secret pattern scan across source, tests, docs, scripts, and CI)
-2. Before pushing or opening a PR, run `./check.sh --full` (or `just rsi-check`) to also verify the stripped release binary (`<= 10 MB`), median cold startup (`< 10 ms`), and emit `RSI_METRICS`.
+2. Before pushing or opening a PR, run `./check.sh --full` (or `just rsi-check`) to also verify the stripped release binary (`<= 10 MB`), median startup (`< 10 ms`), and emit `RSI_METRICS`.
 3. For any change claiming a latency, binary-size, or memory improvement, record before-and-after `RSI_METRICS` and revert changes that do not measurably improve the baseline.
 
 ## 3. Fresh-Subagent Review
@@ -40,5 +42,5 @@ Read and follow this file before pushing any branch or opening a pull request. I
 ## 5. CI and Merge Gate
 1. Watch all required GitHub Actions checks (`macos-latest` and `ubuntu-latest`) via `gh pr checks --watch`.
 2. Diagnose and fix any CI failure or valid review feedback on the branch without weakening lints, budgets, or assertions.
-3. Merge only when explicitly authorized (an active `/goal` RSI campaign authorizes squash-merging green `RSI`-labeled PRs with `--squash --delete-branch`). Never force-push shared history or merge with red or pending checks.
+3. Merge only when the user explicitly asks. Never force-push shared history or merge with red or pending checks.
 4. Obey the Stop Rule in [principles.md](principles.md): when no remaining candidate clears the 5-part Value Bar, stop cleanly rather than inventing fluff PRs.
