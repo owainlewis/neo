@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -80,22 +80,44 @@ impl TerminalGuard {
     fn enter(workdir: &Path) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        let name = workdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("neo");
-        let _ = write!(stdout, "\x1b]0;λ neo · {name}\x07");
-        let _ = stdout.flush();
-        let backend = CrosstermBackend::new(stdout);
-        let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        let setup = (|| -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )?;
+            let name = workdir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("neo");
+            let _ = write!(stdout, "\x1b]0;λ neo · {name}\x07");
+            let _ = stdout.flush();
+            let backend = CrosstermBackend::new(stdout);
+            Ok(Terminal::new(backend)?)
+        })();
+        match setup {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(err) => {
+                let mut out = io::stdout();
+                let _ = execute!(
+                    out,
+                    DisableMouseCapture,
+                    DisableBracketedPaste,
+                    LeaveAlternateScreen,
+                    Show
+                );
+                let _ = disable_raw_mode();
+                Err(err)
+            }
+        }
     }
 
     fn suspend(&mut self) -> Result<()> {
         disable_raw_mode()?;
         execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -109,7 +131,8 @@ impl TerminalGuard {
         execute!(
             self.terminal.backend_mut(),
             EnterAlternateScreen,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableMouseCapture
         )?;
         let name = workdir
             .file_name()
@@ -127,6 +150,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -138,6 +162,8 @@ impl Drop for TerminalGuard {
 enum InputMsg {
     Key(KeyEvent),
     Paste(String),
+    ScrollUp(usize),
+    ScrollDown(usize),
     Resize,
 }
 
@@ -261,6 +287,7 @@ struct App {
     history_idx: Option<usize>,
     scroll_from_bottom: usize,
     last_max_scroll: usize,
+    last_canvas_width: u16,
     pending_prompts: VecDeque<String>,
     verbose: bool,
     last_turn_s: Option<f64>,
@@ -300,6 +327,7 @@ impl App {
             history_idx: None,
             scroll_from_bottom: 0,
             last_max_scroll: 0,
+            last_canvas_width: 0,
             pending_prompts: VecDeque::new(),
             verbose: false,
             last_turn_s: None,
@@ -343,6 +371,30 @@ impl App {
             text: text.into(),
         });
         self.scroll_from_bottom = 0;
+    }
+
+    fn push_note_preserve_scroll(
+        &mut self,
+        glyph: &'static str,
+        color: Color,
+        text: impl Into<String>,
+    ) {
+        self.blocks.push(Block::Note {
+            glyph,
+            color,
+            text: text.into(),
+        });
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.scroll_from_bottom = self
+            .scroll_from_bottom
+            .saturating_add(lines)
+            .min(self.last_max_scroll);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
     }
 
     fn push_assistant_delta(&mut self, delta: &str) {
@@ -461,7 +513,7 @@ impl App {
                 });
             }
             AgentEvent::TranscriptEdited { before, after } => {
-                self.push_note(
+                self.push_note_preserve_scroll(
                     "↺",
                     C_MUTED,
                     format!("context pruned ({before} -> {after} items)"),
@@ -469,7 +521,7 @@ impl App {
             }
             AgentEvent::StatusLine(_) => {}
             AgentEvent::Notice(msg) => {
-                self.push_note("!", C_AMBER, msg);
+                self.push_note_preserve_scroll("!", C_AMBER, msg);
             }
         }
     }
@@ -569,6 +621,18 @@ fn spawn_input_reader(
                                     break;
                                 }
                             }
+                            Event::Mouse(m) => {
+                                let scroll_msg = match m.kind {
+                                    MouseEventKind::ScrollUp => Some(InputMsg::ScrollUp(3)),
+                                    MouseEventKind::ScrollDown => Some(InputMsg::ScrollDown(3)),
+                                    _ => None,
+                                };
+                                if let Some(msg) = scroll_msg
+                                    && in_tx.send(msg).is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Event::Resize(_, _) => {
                                 let _ = in_tx.send(InputMsg::Resize);
                             }
@@ -630,6 +694,8 @@ pub async fn run_interactive(agent: Agent, trusted: bool) -> Result<()> {
                 dirty = true;
                 match msg {
                     InputMsg::Resize => {}
+                    InputMsg::ScrollUp(n) => app.scroll_up(n),
+                    InputMsg::ScrollDown(n) => app.scroll_down(n),
                     InputMsg::Paste(text) => {
                         app.last_ctrl_c = None;
                         app.insert_str(&text);
@@ -851,22 +917,30 @@ fn handle_key(app: &mut App, key: KeyEvent, term_height: u16) -> Option<String> 
             }
         }
         (KeyCode::PageUp, _) => {
-            app.scroll_from_bottom = app
-                .scroll_from_bottom
-                .saturating_add(page)
-                .min(app.last_max_scroll);
+            app.scroll_up(page);
         }
         (KeyCode::PageDown, _) => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(page);
+            app.scroll_down(page);
         }
-        (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
-            app.scroll_from_bottom = app
-                .scroll_from_bottom
-                .saturating_add(3)
-                .min(app.last_max_scroll);
+        (KeyCode::Up, m)
+            if m.contains(KeyModifiers::SHIFT)
+                || m.contains(KeyModifiers::ALT)
+                || m.contains(KeyModifiers::CONTROL) =>
+        {
+            app.scroll_up(3);
         }
-        (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+        (KeyCode::Down, m)
+            if m.contains(KeyModifiers::SHIFT)
+                || m.contains(KeyModifiers::ALT)
+                || m.contains(KeyModifiers::CONTROL) =>
+        {
+            app.scroll_down(3);
+        }
+        (KeyCode::Home, m) if m.contains(KeyModifiers::CONTROL) => {
+            app.scroll_from_bottom = app.last_max_scroll;
+        }
+        (KeyCode::End, m) if m.contains(KeyModifiers::CONTROL) => {
+            app.scroll_from_bottom = 0;
         }
         (KeyCode::Tab, _) => {
             if let Some(completed) = complete_slash_input(&app.input, &app.slash_candidates) {
@@ -1210,6 +1284,13 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let total_visual: usize = lines.iter().map(|l| wrapped_line_rows(l, wrap_w)).sum();
     let view_h = area.height as usize;
     let max_scroll = total_visual.saturating_sub(view_h);
+    // Keep the user's visible top line pinned symmetrically across content growth/shrink
+    // while avoiding bogus shifts when terminal width changes re-wrap earlier lines.
+    if app.scroll_from_bottom > 0 && app.last_canvas_width == area.width {
+        let prev_scroll_y = app.last_max_scroll.saturating_sub(app.scroll_from_bottom);
+        app.scroll_from_bottom = max_scroll.saturating_sub(prev_scroll_y);
+    }
+    app.last_canvas_width = area.width;
     app.last_max_scroll = max_scroll;
     app.scroll_from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(app.scroll_from_bottom);
@@ -1224,9 +1305,18 @@ fn draw_canvas(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 fn draw_composer(frame: &mut Frame<'_>, area: Rect, app: &App, input_rows: usize) {
     let w = area.width as usize;
     let scroll_badge = if app.scroll_from_bottom > 0 {
-        " ↑ scrolled (Esc to jump) "
+        let jump_hint = if app.running.is_some() {
+            "Ctrl+End"
+        } else {
+            "Esc"
+        };
+        format!(
+            " ↑ {}/{} ({jump_hint} to bottom) ",
+            app.scroll_from_bottom,
+            app.last_max_scroll.max(app.scroll_from_bottom)
+        )
     } else {
-        ""
+        String::new()
     };
     let rule_w = w.saturating_sub(4 + scroll_badge.chars().count());
     let rule_line = if scroll_badge.is_empty() {
@@ -2851,6 +2941,7 @@ mod tests {
             history_idx: None,
             scroll_from_bottom: 0,
             last_max_scroll: 0,
+            last_canvas_width: 0,
             pending_prompts: VecDeque::new(),
             verbose: false,
             last_turn_s: None,
@@ -3000,5 +3091,62 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.0 KB");
         assert_eq!(fmt_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn mouse_and_streaming_scroll_pin_user_viewport_and_preserve_on_notice() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = dummy_app();
+        app.blocks.push(Block::assistant(
+            (0..30)
+                .map(|i| format!("line-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let initial_max = app.last_max_scroll;
+        assert!(initial_max > 10);
+
+        // Mouse wheel up moves viewport upward and clamps cleanly.
+        app.scroll_up(6);
+        assert_eq!(app.scroll_from_bottom, 6);
+        let pinned_top = initial_max - app.scroll_from_bottom;
+
+        // Streaming new assistant lines below must keep the visible top line pinned.
+        app.push_assistant_delta("\nline-30\nline-31\nline-32\nline-33");
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
+
+        // Grow/shrink of the composer (e.g. Shift+Enter then Backspace) must not ratchet upward.
+        app.insert_char('\n');
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
+        app.backspace();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.last_max_scroll - app.scroll_from_bottom, pinned_top);
+
+        // Background notices must not yank the scrolled-up user back to the bottom.
+        app.handle_agent_event(AgentEvent::Notice("retrying".into()));
+        assert!(app.scroll_from_bottom > 0);
+
+        // Ctrl+Home jumps to top, Ctrl+End jumps back to bottom, mouse scroll down moves down.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
+            12,
+        );
+        assert_eq!(app.scroll_from_bottom, app.last_max_scroll);
+        app.scroll_down(3);
+        assert_eq!(app.scroll_from_bottom, app.last_max_scroll - 3);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+            12,
+        );
+        assert_eq!(app.scroll_from_bottom, 0);
     }
 }
